@@ -2,7 +2,7 @@
 // 用 canvas/document 桩挂载真实库代码，断言节点 rect 与报错行为。
 import * as UI from '../canvas-ui.js';
 const { createApp, h, jsx, Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView,
-        signal, computed, effect, useSignal, useFrame, useAnimatedValue, transformJSX, VERSION } = UI;
+        signal, computed, effect, useSignal, useFrame, useAnimatedValue, transformJSX, VERSION, Navigator, useNavigation } = UI;
 
 /* ---------- 浏览器环境桩 ---------- */
 let rafQueue = [];
@@ -105,11 +105,11 @@ function throws(fn, pattern, name) {
 }
 
 /* ---------- 版本与导出 ---------- */
-eq(VERSION, '1.3.0', '版本号');
+eq(VERSION, '1.4.0', '版本号');
 for (const n of ['createApp','render','signal','computed','effect','useSignal',
   'jsx','jsxs','h','Column','Row','View','Text','Button','Input',
   'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX',
-  'useFrame','useAnimatedValue'])
+  'useFrame','useAnimatedValue','Navigator','useNavigation'])
   ok(typeof UI[n] === 'function', '导出 ' + n);
 
 ok(UI.Fragment !== undefined, '导出 Fragment');
@@ -998,6 +998,143 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const t = findAll(app.root, 'Text')[0];
   eq(t.rect.w, 380, 'absolute Text 拉伸宽');
   ok(t._lines.length > 1, 'absolute Text 按拉伸宽换行');
+  app.destroy();
+}
+
+/* ---------- v1.4.0：Navigator 页面栈 ---------- */
+{
+  let navRef = null;
+  function Home(props) {
+    navRef = useNavigation();
+    const n = useSignal(0);
+    return h(Column, null,
+      h(Text, null, 'home ' + n.get()),
+      h(Button, { onClick: () => n.set(n.get() + 1) }, 'inc'),
+      h(Button, { onClick: () => props.navigation.push('detail', { id: 42 }) }, 'go'));
+  }
+  function Detail(props) {
+    return h(Column, null, h(Text, null, 'detail ' + props.route.params.id));
+  }
+  const app = mount(() => h(Navigator, { initial: 'home', transition: 'none',
+    screens: { home: Home, detail: Detail } }));
+  ok(navRef && navRef.current().name === 'home', 'Navigator 初始页 + useNavigation');
+  eq(navRef.canPop(), false, '根页 canPop=false');
+  navRef.push('detail', { id: 7 });
+  flushFrames();
+  eq(navRef.current().name, 'detail', 'push 后当前页');
+  eq(navRef.current().params.id, 7, 'push 传参');
+  ok(findAll(app.root, 'Text').some(t => t.props.text === 'detail 7'), '详情页渲染参数');
+  eq(navRef.pop(), true, 'pop 返回 true');
+  flushFrames();
+  eq(navRef.current().name, 'home', 'pop 回首页');
+  eq(navRef.pop(), false, '根页 pop 返回 false 不炸');
+  throws(() => navRef.push('nope'), /没有叫/, 'push 未知页报错');
+  app.destroy();
+}
+throws(() => mount(() => h(Navigator, { screens: { home: () => h(Text, null, 'x') }, initial: 'nope' })),
+  /没有叫/, 'Navigator initial 未知报错');
+throws(() => mount(() => h(Navigator, { screens: {} })), /screens/, 'Navigator screens 空报错');
+throws(() => mount(() => h(Navigator, { screens: { home: () => h(Text, null, 'x') }, transition: 'zoom' })),
+  /slide/, 'Navigator transition 拼错报错列合法值');
+
+/* ---------- v1.4.0：文字选中 ---------- */
+{
+  const app = mount(() => h(Column, { padding: 20 },
+    h(Text, { selectable: true, size: 15 }, 'hello world selectable')));
+  // 桩 measureText 每字 8px：x=20 起，拖到 x=20+5*8=60 应选中 hello
+  fire(app, 'pointerdown', { x: 20, y: 30 });
+  fire(app, 'pointermove', { x: 60, y: 30 });
+  fire(app, 'pointerup', { x: 60, y: 30 });
+  eq(app.getSelectionText(), 'hello', '拖拽选字选中 hello');
+  app.clearSelection();
+  eq(app.getSelectionText(), '', 'clearSelection 清空');
+  app.destroy();
+}
+{
+  // 跨 Text 节点选区
+  const app = mount(() => h(Column, { padding: 20, gap: 0 },
+    h(Text, { selectable: true, size: 15, lineHeight: 20 }, 'first line'),
+    h(Text, { selectable: true, size: 15, lineHeight: 20 }, 'second line')));
+  fire(app, 'pointerdown', { x: 20, y: 30 });
+  fire(app, 'pointermove', { x: 20 + 6 * 8, y: 50 });
+  fire(app, 'pointerup', { x: 20 + 6 * 8, y: 50 });
+  ok(app.getSelectionText().includes('first') && app.getSelectionText().includes('second'),
+    '跨 Text 节点选区：' + JSON.stringify(app.getSelectionText()));
+  app.destroy();
+}
+throws(() => mount(() => h(Text, { selectable: 'yes' }, 'x')), /布尔/, 'selectable 字符串报错');
+
+/* ---------- v1.4.0：变高列表虚拟化 ---------- */
+{
+  const items = Array.from({ length: 1000 }, (_, i) => ({ id: i, lines: (i % 5) + 1 }));
+  const app = mount(() => h(ScrollList, {
+    items, estimatedRowHeight: 60, border: false, divider: false,
+    renderItem: (item) => h(View, { height: item.lines * 20, background: '#eee' },
+      h(Text, null, 'row ' + item.id))
+  }), 400, 600);
+  const list = findAll(app.root, 'ScrollList')[0];
+  ok(list._visibleRows.length < 30, '1000 变高行只画可见行：' + list._visibleRows.length);
+  ok(list._contentH > 1000 * 20, '变高列表总高估算：' + list._contentH);
+  const heights = list._visibleRows.map(r => r.rect.h);
+  ok(new Set(heights).size > 1, '可见行高度不一（变高生效）');
+  // 滚到中部
+  fire(app, 'wheel', { x: 200, y: 300, deltaY: 30000, deltaMode: 0 });
+  flushFrames();
+  ok(list._visibleRows.length < 30, '滚到中部仍只画可见行');
+  ok(list._visibleRows[0].path.includes('/row/'), '中部可见行存在');
+  app.destroy();
+}
+throws(() => mount(() => h(ScrollList, { items: [], rowHeight: 50, estimatedRowHeight: 60 })),
+  /冲突/, 'rowHeight 与 estimatedRowHeight 冲突报错');
+
+/* ---------- v1.4.0：绘制绑定动画快路径 ---------- */
+{
+  let avRef = null;
+  function App() {
+    const y = useAnimatedValue(0);
+    avRef = y;
+    return h(Column, null,
+      h(View, { width: 100, height: 40, background: '#f00', offsetY: y, opacity: y }));
+  }
+  const app = mount(App);
+  const renders0 = app.stats.renders, layouts0 = app.stats.layouts;
+  avRef.set(30);
+  flushFrames(5);
+  eq(app.stats.renders, renders0, '绑定 AnimatedValue 变化不重展开');
+  eq(app.stats.layouts, layouts0, '绑定 AnimatedValue 变化不重布局');
+  ok(app.stats.paints > 0, '绑定变化仍重绘');
+  app.destroy();
+}
+throws(() => mount(() => h(View, { offsetY: signal('x') })), /AnimatedValue/, '绑定非数值 signal 报错');
+
+/* ---------- v1.4.0：小项 ---------- */
+{
+  const app = mount(() => h(Column, null,
+    h(View, { height: 6, background: 'repeating-linear-gradient(to right, #e4572e 0 14px, #3a6ea5 14px 28px)' }),
+    h(View, { width: 50, height: 50, background: '#abc', rotate: 15, cursor: 'grab' })));
+  ok(app.root, '渐变 + rotate + cursor 挂载');
+  app.destroy();
+}
+throws(() => mount(() => h(View, { background: 'linear-gradient(red)' })), /渐变/, '渐变色标不足报错');
+throws(() => mount(() => h(View, { cursor: 'hand' })), /pointer/, 'cursor 拼错报错列合法值');
+throws(() => mount(() => h(View, { scale: 2, scaleX: 1 })), /冲突/, 'scale 与 scaleX 冲突报错');
+{
+  let clicks = 0;
+  const app = mount(() => h(Column, { padding: 20 },
+    h(Button, { disabled: true, onClick: () => clicks++ }, '禁用')));
+  const btn = findAll(app.root, 'Button')[0];
+  clickAt(app, btn.rect.x + 20, btn.rect.y + 20);
+  eq(clicks, 0, 'disabled Button 不触发 click');
+  app.destroy();
+}
+{
+  // Image Blob src + onLoad（bitmap 对象走已解码路径）
+  let loaded = 0;
+  const bmp = { width: 10, height: 10 };
+  const app = mount(() => h(UI.Image, { src: bmp, width: 50, height: 50, onLoad: () => loaded++ }));
+  flushFrames();
+  await Promise.resolve();
+  eq(loaded, 1, 'Image bitmap src 触发 onLoad');
   app.destroy();
 }
 

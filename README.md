@@ -55,22 +55,24 @@ export default {
 - [examples/flex-layout.html](examples/flex-layout.html) — flex / margin / flexShrink / justify 一次看全
 - [examples/scroll-view.html](examples/scroll-view.html) — ScrollView 混合内容一页滚 + 嵌套 ScrollList
 - [examples/overlays-gestures.html](examples/overlays-gestures.html) — 浮层与手势：absolute 角标、fixed 遮罩+底部菜单、Toast、clip、长按/右键、拖拽
-- [examples/clippup-home.html](examples/clippup-home.html) — 真实产品首页原型：剪贴汪「小狗邮差」首页（动画小狗、状态卡、航空信变高卡片、点按复制、长按菜单、Toast、设置页），验证库做产品界面的能力边界
+- [examples/clippup-home.html](examples/clippup-home.html) — 真实产品首页原型：剪贴汪「小狗邮差」首页（Navigator 转场、变高虚拟列表、选字复制、动画快路径、长按菜单、Toast）
+- [examples/navigation-selection.html](examples/navigation-selection.html) — Navigator 页面栈 + 选字 + 1000 条变高虚拟列表
 
 ## 组件 API
 
 | 组件 | 说明 |
 |---|---|
 | `Column` / `Row` / `View` | 布局容器。Column 纵向、Row 横向、View 是带背景的盒子（纵向排子节点）。没有 `direction` prop，想横向排请嵌 `Row`。 |
-| `Text` | `size / weight / color / align(left\|center\|right) / wrap / lineHeight / mono / strike`。子节点是文字，可混表达式。默认不换行、超宽省略，`wrap` 开启换行。 |
-| `Button` | `onClick(e)`、`variant="ghost"` 次要样式、`size / padX / height / background / color / radius`。事件对象有 `e.x / e.y / e.app / e.stopPropagation()`。 |
+| `Text` | `size / weight / color / align(left\|center\|right) / wrap / lineHeight / mono / strike / selectable`。默认不换行、超宽省略，`wrap` 换行；`selectable` 可拖拽选字复制（见「文字选中」）。 |
+| `Button` | `onClick(e)`、`variant="ghost"`、`disabled`（变淡、不触发 click、光标 not-allowed）、`size / padX / height / background / color / radius`。 |
 | `Input` | 单行输入框。`value` + `onInput(v)` 受控，或不传 value 用内部状态；`placeholder / label / onSubmit(v)`（回车）/ `shake`。键盘与 IME 由隐藏 DOM input 承接，光标、选区、组词下划线画回 canvas。`label` 是给屏幕阅读器的可访问名称（不显示），不传则用 `placeholder`。 |
 | `Switch` | `checked` + `onChange(v)`。`checked` 只接受布尔值，写 `checked={false}`；字符串 `checked="false"` 会报错（`"false"` 在 JS 里是 truthy，有歧义）。 |
 | `Slider` | `min / max / value / onChange(v) / step`，可拖拽也可点轨道跳转。 |
-| `ScrollList` | 虚拟滚动列表：`items` 数组 + `rowHeight` + `renderItem(item, index)`。滚轮、拖拽、惯性、滚动条内置，只绘制可见行。也支持 `scrollTop / onScroll / resetScroll / scrollbar`，语义同 ScrollView。 |
+| `ScrollList` | 虚拟滚动列表：`items` + `renderItem`，等高行 `rowHeight` 或变高行 `estimatedRowHeight`（二选一，实测修正、只画可见行）。`border={false}` 且不给 background 时透明无框。 |
 | `ScrollView` | 通用纵向滚动容器：任意子节点按 Column 语义排版，内容超高可滚。详见下面「滚动」一节。 |
-| `Image` | `src / width / height / radius / fit(cover\|contain\|fill)`，加载完成自动重绘。 |
+| `Image` | `src`（URL / Blob / ImageBitmap）/ `fit` / `onLoad` / `onError`（失败画破图占位不静默）。 |
 | `Spacer` | 占位，常配 `flex={1}` 把两边顶开。 |
+| `Navigator` | 页面栈：`screens={{home: Home}}` + `initial` + `transition(slide\|fade\|none)` + `hash` + `keepAlive`。见「导航」。 |
 | 自定义组件 | 普通函数，接收 props（含 children）返回 JSX，大写开头。条件渲染、列表 `map` 都是普通 JS，`key` 可选。 |
 
 ## 布局 props
@@ -80,9 +82,9 @@ export default {
 - **flex / flexShrink**：`flex`（flexGrow）在主轴按比例瓜分剩余空间；flex 子节点按分到的份额测量，所以 Row 里 flex 列的 wrap 长文本会正确换行、不会挤走固定宽的兄弟（v1.2.1，剪贴汪原型实测修复）。`flexShrink` 是空间不足时的压缩比例（按 flexShrink × 基础尺寸压缩，下限 `minWidth / minHeight`）；**默认 0**（和 CSS 默认 1 不同），不传不压缩。
 - **align / justify**：align 是交叉轴对齐 `start | center | end | stretch`（默认 stretch，所以 Column 里的按钮默认拉满宽度）；justify 是主轴分布 `start | center | end | space-between | space-around | space-evenly`。也接受 CSS 习惯的 `flex-start / flex-end`。
 - **width / height**：固定尺寸（数字，CSS 像素），是含 padding 的**外框总宽/总高**（border-box）。不传按内容测量：Column 里默认 stretch 占满父宽，Row 里默认内容宽、`flex={1}` 占剩余。根节点强制撑满 canvas，width/height 不生效。
-- **background / color**：颜色值，或主题 token：`bg / card / ink / sub / faint / accent / accent2 / accentInk / line / chip / rowHover / track / doneInk`，用 token 的颜色随深色主题过渡。
+- **background / color**：颜色值、主题 token（`bg / card / ink / sub / faint / accent / accent2 / accentInk / line / chip / rowHover / track / doneInk`），或渐变字符串 `linear-gradient(...)` / `repeating-linear-gradient(to right, #e4572e 0 14px, #3a6ea5 14px 28px)`（background 专用，色标位置 % 或 px）。
 - **radius / border / shadow**：圆角、描边、投影开关。
-- **offsetX / offsetY**：只挪绘制位置、不参与布局的偏移（可为负），邻居不动，命中测试跟随。动画位移靠它；没有 rotate/scale 变换 prop。事件见下面「手势事件」，浮层见「浮层与绝对定位」。
+- **绘制变换**：`offsetX / offsetY`（平移，命中跟随）、`rotate`（度，绕中心；命中按未旋转矩形近似）、`scale / scaleX / scaleY`、`opacity`。这几个可直接绑 AnimatedValue 走绘制快路径（见「动画」）。`cursor` prop：`default|pointer|text|grab|grabbing|not-allowed|move`。
 
 ### 传错会报错，不静默
 
@@ -146,7 +148,7 @@ export default {
 
 两种滚动容器，共用同一套手势（滚轮、拖拽、惯性、滚动条）：
 
-- **ScrollList**：等高行长列表，虚拟化只画可见行，1000 行不怕。
+- **ScrollList**：虚拟化只画可见行，1000 行不怕。等高行 `rowHeight`；**变高行 `estimatedRowHeight`**（v1.4.0）：未测行用估算高算总高，可见行实测后修正缓存（按行 key + 列表宽），修正不让内容跳。两者同传报错。注意行组件仍会全部展开（renderItem 全跑），虚拟化省的是布局/绘制；renderItem 别做重活。
 - **ScrollView**：任意混合内容一页滚——标题、图片、表单、长文本随便混。子节点**全量布局**（滚出视口的跳过绘制），内容几百个节点没问题，几千行等高数据请用 ScrollList。
 
 ```jsx
@@ -169,6 +171,36 @@ export default {
 - **嵌套滚动**：滚轮优先内层，内层到边界后剩余量继续传外层，全部到边界则不拦截、页面自己滚。拖拽绑定按下时最内层「可滚」的容器（内层内容不超高则绑外层），拖到边界不转交外层。Slider 拖拽优先于滚动拖拽。
 - resize 变高、内容变短时滚动位置自动钳制，不会滚过头露出空白。滚出去的节点点不到、滚进来的点得准，绘制裁剪在视口内（圆角按圆角裁）。
 
+## 导航：Navigator（v1.4.0）
+
+```jsx
+function Home(props) {
+  return <Button onClick={() => props.navigation.push('detail', { id: 42 })}>详情</Button>
+}
+function Detail(props) {
+  const nav = useNavigation()
+  return <Column><Text>id={props.route.params.id}</Text>
+    <Button onClick={() => nav.pop()}>返回</Button></Column>
+}
+<Navigator initial="home" transition="slide" duration={300} hash
+           screens={{ home: Home, detail: Detail }} />
+```
+
+- 控制器：`push(name, params) / pop() / replace(name, params) / reset(name, params) / canPop() / current()`，页面 props 和 `useNavigation()` 都能拿到；push 未知页名报错并建议最接近的。页面收到 `route={name, params}`。
+- **保活语义**：`keepAlive` 默认 true——栈内页面 useSignal 状态与滚动位置按栈帧保留，pop 回去还在；离屏页不展开/不绘制/不跑 useFrame。`keepAlive={false}` 被盖住的页转场后销毁状态。pop/replace 的帧转场后销毁 hook/state。
+- 转场 `slide`（推入右滑入、返回反向）/ `fade` / `none`，`duration` 毫秒；减少动态效果时直接切。转场中两页同画、命中只给顶页。
+- `hash`：同步 `location.hash`（`#/页名`），浏览器返回键自动 pop；不传不碰地址栏。
+- 返回手势：左边缘 24px 内按下右滑超 60px 自动 pop（canPop 时）。
+
+## 文字选中（v1.4.0）
+
+`<Text selectable>` opt-in（默认不可选，不抢点击/滚动）：
+
+- 鼠标/笔拖拽选字（抑制滚动与 click）；触摸拖拽照常滚动，**长按 selectable 文字选词**后拖动扩选（优先于祖先 `onLongPress`）。
+- 选区可跨多个 selectable Text（按展开顺序，复制时节点间换行）；高亮按行绘制，wrap 多行照常。
+- Ctrl/Cmd+C 复制（Input 聚焦时不劫持）；`app.getSelectionText() / copySelection() / clearSelection()`。
+- 点不可选区域清选区。选区是像素级字符映射，省略号截断的非 wrap 文本按原文选。
+
 ## 状态：signal
 
 ```js
@@ -186,7 +218,7 @@ function App() {
 
 渲染时读过的 signal 变了，组件树自动重新展开并重绘；滚动位置、输入框焦点等内部状态按节点位置保留。`useSignal` 不要写在条件分支里，顺序要稳定。
 
-`createApp(canvas, App, options)` 的 options：`dark` 传 `signal<boolean>` 控制深色主题（颜色逐帧插值）；`onStats` 每 600ms 回调 `{fps, paints, visibleRows}`；`background` 画布底色。返回的 app 有 `destroy() / repaint() / burst(x, y) / stats`。别名 `render(App, canvas)` 也可用。
+`createApp(canvas, App, options)` 的 options：`dark` 传 `signal<boolean>` 控制深色主题（颜色逐帧插值）；`onStats` 每 600ms 回调 `{fps, paints, visibleRows, renders, layouts}`；`background` 画布底色。返回的 app 有 `destroy() / repaint() / burst(x, y) / stats / getSelectionText() / copySelection() / clearSelection()`。别名 `render(App, canvas)` 也可用。
 
 ## 动画（v1.2.0）
 
@@ -213,22 +245,23 @@ function Puppy() {
 
 - `useFrame(cb)`：`cb(dtMs, nowMs)` 每帧调用；组件从树上消失后自动注销，不用手动清理。
 - `useAnimatedValue(initial)`：返回带 `get/peek/set/subscribe` 的数值 signal，另有 `animateTo(target, {duration, easing, onDone})`、`stop()`、`animating`。easing 内置 `linear / easeOut / easeIn / easeInOut / spring`（轻微过冲），也可传函数；传错当场报错。系统开了「减少动态效果」时 animateTo 直接跳到终点。
-- 动画值变化走 signal → **整棵组件树每帧重新展开 + 布局**。原型/产品首页规模（几百节点）没问题（剪贴汪原型桩环境约 6ms/帧）；几千节点别这么玩。没有布局动画（FLIP）、没有 rotate/scale、没有手势驱动的物理动画。
+- **绘制绑定快路径（v1.4.0）**：`offsetX/offsetY/opacity/rotate/scale/scaleX/scaleY` 可直接绑 AnimatedValue，paint 时 peek 取值，动画帧**只重绘、不重展开、不重布局**。注意别在组件里 `.get()` 读它（那会订阅、回到整树重渲染）；useFrame 里 `.set()` 写值即可。桩环境实测（100 张卡约 300 节点）：旧时钟-signal 路径 5.41ms/帧（renders/layouts 各 +60），绑定路径 0.47ms/帧（renders/layouts +0），约 11 倍。`app.stats` 有 renders/layouts/paints 计数可自查。
+- 其它动画值（改 width/颜色/文案）仍走 signal 整树重展开。没有布局动画（FLIP）、没有手势物理动画。
 
 ## 已知限制（如实写）
 
-- **文字不能选中复制**，也没有查找、SEO——canvas 里只有像素。
+- **查找/SEO 没有**——canvas 里只有像素。文字选中 v1.4.0 已补（`Text selectable`，见上）。
 - **无障碍**：没有给屏幕阅读器的语义树，canvas 里的文字/按钮读屏读不到（Flutter Web 要为此额外维护一棵隐藏 DOM，这个库还没做，认真产品请慎用）。例外是输入框：承接 IME 的隐藏 input 是真 DOM 输入框，聚焦时读屏能读到它的可访问名称（`label`，没传用 `placeholder`）和已输入内容；canvas 元素本身带默认 `aria-label="Canvas 应用界面"`，可自行覆盖。
 - **输入框是单行**的，靠隐藏 input 承接 IME；多行编辑、富文本没有。
-- **布局是简化 Flexbox**：没有 flex-wrap、百分比尺寸、渐变/虚线边框（航空信条纹要一排小色块拼）。绝对定位/fixed 浮层、clip 裁剪、手势事件 v1.3.0 已补（见上文对应章节）；zIndex 只在同父兄弟间排序（fixed 除外），没有 pointerEvents、没有双击/键盘事件。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
-- **滚动只有纵向**：ScrollView / ScrollList 都不支持横向滚动；ScrollView 子节点全量布局，长等高列表请用虚拟化的 ScrollList。
+- **布局是简化 Flexbox**：没有 flex-wrap、百分比尺寸、虚线边框。渐变背景 v1.4.0 已补。绝对定位/fixed 浮层、clip 裁剪、手势事件 v1.3.0 已补（见上文对应章节）；zIndex 只在同父兄弟间排序（fixed 除外），没有 pointerEvents、没有双击/键盘事件。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
+- **滚动只有纵向**；ScrollView 子节点全量布局，长列表请用 ScrollList（等高/变高都虚拟化绘制，但 renderItem 仍全展开）。
 - **重渲染是整树展开**：signal 变化会重新跑一遍组件函数（只画可见行，列表不怕长），但别在组件函数里做重计算或副作用。
 - **迷你转译器**只覆盖常用 JSX 子集：不支持 TypeScript、正则字面量里别写 `<` 和引号。正式项目请用 esbuild/Vite 编译 JSX。
 
 ## 测试
 
 ```bash
-npm test   # node tests/run.mjs，canvas/document 桩环境，234 项断言
+npm test   # node tests/run.mjs，canvas/document 桩环境，268 项断言
 ```
 
 ## License

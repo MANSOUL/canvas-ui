@@ -1,5 +1,5 @@
 /* ================================================================
- * canvas-ui.js  v1.3.0
+ * canvas-ui.js  v1.4.0
  * 一个把整个应用界面画在 <canvas> 上的小 UI 库，零依赖、单文件。
  *
  * 用法（ES module + JSX，配合 esbuild/vite 的 automatic runtime）：
@@ -37,13 +37,18 @@
  * 手势：onPointerDown/Up/Move/Cancel、onLongPress（库判定，移动/松手/
  * 滚动取消）、onContextMenu（右键，阻止浏览器菜单）。
  *
- * 已知代价（和 Flutter Web 同类）：文字不能选中复制、没有无障碍
- * 语义树、SEO 不友好；文本输入靠一个隐藏的 <input> 承接 IME。
+ * v1.4.0：Navigator 页面栈+转场、Text selectable 选字复制、
+ * ScrollList 变高行虚拟化（estimatedRowHeight）、offset/opacity/
+ * rotate/scale 可直接绑 AnimatedValue 走绘制快路径（不重展开/布局），
+ * 另有渐变背景、cursor、Image onLoad/onError、Button disabled。
+ *
+ * 已知代价（和 Flutter Web 同类）：没有无障碍语义树、SEO 不友好；
+ * 文本输入靠一个隐藏的 <input> 承接 IME。
  * ================================================================ */
 const CanvasUI = (() => {
 'use strict';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -133,7 +138,8 @@ const ScrollView = builtin('ScrollView');
 const Image = builtin('Image');
 const Spacer = builtin('Spacer');
 const Paw = builtin('Paw');
-const BUILTINS = { Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw };
+const Navigator = builtin('Navigator');
+const BUILTINS = { Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw, Navigator };
 const LOWERCASE_ALIASES = {};
 Object.keys(BUILTINS).forEach(k => { LOWERCASE_ALIASES[k.toLowerCase()] = k; });
 
@@ -150,6 +156,16 @@ function useSignal(initial) {
 function useApp() {
   if (!hookCtx) throw new Error('useApp 只能在组件函数里调用');
   return hookCtx.app;
+}
+/* useNavigation()：拿到最近的 <Navigator> 的导航控制器
+ * { push(name, params), pop(), replace(name, params), reset(name, params),
+ *   canPop(), current() }。页面组件也会收到 navigation / route props。 */
+function useNavigation() {
+  if (!hookCtx) throw new Error('useNavigation 只能在组件函数里调用');
+  const nav = hookCtx.app._navStack && hookCtx.app._navStack[hookCtx.app._navStack.length - 1];
+  if (!nav) throw new Error('useNavigation 用错了：当前组件不在 <Navigator> 的页面里，'
+    + '没有导航栈可用。请把页面放进 <Navigator screens={{...}}>，或在页面组件里用 props.navigation。');
+  return nav;
 }
 
 /* ---------------- 动画：帧回调 + 数值补间 ----------------
@@ -510,7 +526,7 @@ const PADDING_PROPS = ['padding', 'paddingX', 'paddingY', 'paddingHorizontal', '
 const COMMON_PROPS = ['key', 'children', 'style',
   'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'flex', 'flexGrow', 'flexShrink', 'alignSelf', ...MARGIN_PROPS,
-  'opacity', 'offsetX', 'offsetY',
+  'opacity', 'offsetX', 'offsetY', 'rotate', 'scale', 'scaleX', 'scaleY', 'cursor',
   /* 浮层定位（v1.3.0）：position 定模式，top/right/bottom/left 只在
    * absolute/fixed 合法，zIndex 只在同父兄弟间排序 */
   'position', 'top', 'right', 'bottom', 'left', 'zIndex',
@@ -525,13 +541,13 @@ const COMPONENT_PROPS = {
   Column: [...COMMON_PROPS, ...CONTAINER_PROPS],
   Row: [...COMMON_PROPS, ...CONTAINER_PROPS],
   View: [...COMMON_PROPS, ...CONTAINER_PROPS],
-  Text: [...COMMON_PROPS, 'size', 'weight', 'color', 'align', 'wrap', 'lineHeight', 'mono', 'strike', 'text'],
-  Button: [...COMMON_PROPS, 'text', 'label', 'variant', 'size', 'padX', 'color', 'background', 'bg', 'radius'],
+  Text: [...COMMON_PROPS, 'size', 'weight', 'color', 'align', 'wrap', 'lineHeight', 'mono', 'strike', 'text', 'selectable'],
+  Button: [...COMMON_PROPS, 'text', 'label', 'variant', 'size', 'padX', 'color', 'background', 'bg', 'radius', 'disabled'],
   Input: [...COMMON_PROPS, 'value', 'placeholder', 'label', 'onInput', 'onChange', 'onSubmit', 'onEnter',
     'shake', 'size', 'padX', 'color', 'background', 'bg', 'radius'],
   Switch: [...COMMON_PROPS, 'checked', 'onChange'],
   Slider: [...COMMON_PROPS, 'min', 'max', 'value', 'step', 'round', 'onChange'],
-  ScrollList: [...COMMON_PROPS, 'items', 'renderItem', 'rowHeight', 'resetScroll',
+  ScrollList: [...COMMON_PROPS, 'items', 'renderItem', 'rowHeight', 'estimatedRowHeight', 'resetScroll',
     'background', 'bg', 'radius', 'border', 'borderWidth', 'divider', 'scrollbar',
     'scrollTop', 'onScroll'],
   /* ScrollView：通用纵向滚动容器。子节点按 Column 语义排（padding/gap/align/
@@ -541,15 +557,21 @@ const COMPONENT_PROPS = {
    * 不收这个 prop（传了报错并说明），免得 clip={false} 误导以为不裁 */
   ScrollView: [...COMMON_PROPS, ...CONTAINER_PROPS.filter(k => k !== 'clip'),
     'scrollTop', 'onScroll', 'resetScroll', 'scrollbar'],
-  Image: [...COMMON_PROPS, 'src', 'fit', 'radius', 'background', 'bg'],
+  Image: [...COMMON_PROPS, 'src', 'fit', 'radius', 'background', 'bg', 'onLoad', 'onError'],
   Spacer: [...COMMON_PROPS],
   Paw: [...COMMON_PROPS, 'size'],
+  /* Navigator：页面栈。screens 是 { 名字: 页面组件函数 }，initial 是
+   * 初始页名；transition slide|fade|none；hash=true 时与 location.hash
+   * 同步（浏览器返回键可 pop）；keepAlive 默认 true（栈内页面状态/
+   * 滚动位置保活，离屏页不展开不绘制）。 */
+  Navigator: [...COMMON_PROPS, 'screens', 'initial', 'transition', 'duration', 'hash', 'keepAlive',
+    'background', 'bg', 'radius', 'clip'],
   Fragment: ['key', 'children']
 };
 const NUMERIC_PROPS = new Set([
   'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'gap', 'flex', 'flexGrow', 'flexShrink', 'size', 'lineHeight', 'radius',
-  'borderWidth', 'padX', 'rowHeight', 'opacity', 'offsetX', 'offsetY', 'min', 'max', 'step', 'shake', 'scrollTop',
+  'borderWidth', 'padX', 'rowHeight', 'estimatedRowHeight', 'opacity', 'offsetX', 'offsetY', 'rotate', 'scale', 'scaleX', 'scaleY', 'min', 'max', 'step', 'shake', 'scrollTop', 'duration',
   'top', 'right', 'bottom', 'left', 'zIndex', 'longPressDelay',
   ...PADDING_PROPS.slice(1), ...MARGIN_PROPS.slice(1)
 ]);
@@ -560,11 +582,11 @@ const NON_NEGATIVE_PROPS = new Set([
   ...PADDING_PROPS.slice(1)
 ]);
 /* 必须大于 0 的数值 prop */
-const POSITIVE_PROPS = new Set(['size', 'lineHeight', 'rowHeight', 'step', 'longPressDelay']);
-const BOOLEAN_PROPS = new Set(['checked', 'wrap', 'mono', 'strike', 'shadow', 'divider', 'round', 'scrollbar', 'clip']);
+const POSITIVE_PROPS = new Set(['size', 'lineHeight', 'rowHeight', 'estimatedRowHeight', 'step', 'longPressDelay']);
+const BOOLEAN_PROPS = new Set(['checked', 'wrap', 'mono', 'strike', 'shadow', 'divider', 'round', 'scrollbar', 'clip', 'selectable', 'disabled', 'hash', 'keepAlive']);
 const HANDLER_PROPS = new Set(['onClick', 'onPointerDown', 'onPointerUp', 'onPointerMove',
   'onPointerCancel', 'onLongPress', 'onContextMenu', 'onChange', 'onInput',
-  'onSubmit', 'onEnter', 'renderItem', 'onScroll']);
+  'onSubmit', 'onEnter', 'renderItem', 'onScroll', 'onLoad', 'onError']);
 const COLOR_PROPS = new Set(['background', 'bg', 'color']);
 const NUMERIC_EXAMPLES = { opacity: '0.5', flex: '1', flexGrow: '1', flexShrink: '1',
   size: '16', weight: '700', lineHeight: '24', radius: '12', gap: '12',
@@ -603,7 +625,6 @@ const PROP_HINTS = {
   id: 'canvas 里没有 DOM id，节点靠组件树位置标识，不需要 id。',
   ref: '不支持 ref；要操作应用本身用 useApp()，要响应点击用 onClick。',
   flexWrap: '不支持 flex-wrap 换行布局；请手动拆成多个 Row/Column。',
-  disabled: '暂不支持 disabled；请用 opacity 表示禁用态，并在 onClick/onChange 里拦截。',
   href: 'canvas 节点不是链接；跳转请在 onClick 里处理。',
   pointerEvents: '不支持 pointerEvents：节点 rect 内都会挡住下层命中（遮罩正是靠这个）。想让浮层不挡点击，请缩小它的 rect，或把 onClick 挂在遮罩上处理。',
   onDoubleClick: '没有双击事件；需要的话在 onClick 里自己记两次点击的时间间隔。',
@@ -620,7 +641,10 @@ const PROP_HINTS = {
   overflowY: '没有 overflowY prop：裁剪子节点用 clip（布尔），纵向滚动用 <ScrollView>，等高长列表用 <ScrollList>。',
   overflowX: '没有 overflowX prop，横向滚动暂不支持；裁剪子节点用 clip（布尔），纵向滚动用 <ScrollView> / <ScrollList>。',
   scrollLeft: '没有 scrollLeft，横向滚动暂不支持；纵向位置用 ScrollView 的 scrollTop。',
-  onScrollEnd: '没有 onScrollEnd；滚动位置变化用 onScroll(scrollTop) 监听。'
+  onScrollEnd: '没有 onScrollEnd；滚动位置变化用 onScroll(scrollTop) 监听。',
+  userSelect: '没有 userSelect：文字可选是 <Text selectable>（拖拽选区、Ctrl/Cmd+C 复制）。',
+  transform: '没有 transform 字符串：绘制变换用 offsetX/offsetY（平移）、rotate（度）、scale/scaleX/scaleY（缩放），都可绑 AnimatedValue。',
+  transition: 'transition 是 <Navigator> 的转场 prop（slide|fade|none）；普通节点动画用 useAnimatedValue + offset/opacity 绑定。'
 };
 function unknownPropError(component, name, fromStyle) {
   let msg = '未知 prop：<' + component + '>' + (fromStyle ? ' 的 style 里有 ' : ' 的 ')
@@ -745,6 +769,52 @@ function booleanProp(component, name, value) {
   }
   throw new Error(msg + '。');
 }
+/* 绘制绑定 prop：可直接传 AnimatedValue/signal，paint 时 peek 取值，
+ * 不订阅、不触发整树重展开+布局（v1.4.0 动画快路径）。传普通数字
+ * 照旧。注意别在组件里 .get() 读它——那会订阅并回到整树重渲染。 */
+const PAINT_BOUND_PROPS = new Set(['offsetX', 'offsetY', 'opacity', 'rotate', 'scale', 'scaleX', 'scaleY']);
+function paintValue(v, fallback) {
+  if (v === undefined || v === null) return fallback;
+  if (isSignal(v)) { const n = Number(v.peek()); return Number.isFinite(n) ? n : fallback; }
+  return v;
+}
+/* 渐变背景子集：linear-gradient / repeating-linear-gradient，
+ * 方向 to right|to left|to bottom|to top|<deg>deg，色标 颜色 [位置%]。
+ * 例：repeating-linear-gradient(to right, #e4572e 0 14px, #3a6ea5 14px 28px)
+ * 位置支持 % 或 px（px 按绘制矩形对应边长换算）。解析失败抛中文错。 */
+function parseGradient(value) {
+  const m = /^(repeating-)?linear-gradient\((.+)\)$/.exec(String(value).trim());
+  if (!m) return null;
+  const parts = [];
+  let depth = 0, cur = '';
+  for (const ch of m[2]) {
+    if (ch === '(') depth++;
+    if (ch === ')') depth--;
+    if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; }
+    else cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  let angle = 180; /* 默认 to bottom */
+  const dirs = { 'to top': 0, 'to right': 90, 'to bottom': 180, 'to left': 270,
+    'to top right': 45, 'to bottom right': 135, 'to bottom left': 225, 'to top left': 315 };
+  if (parts.length && (dirs[parts[0]] !== undefined || /^-?[\d.]+deg$/.test(parts[0]))) {
+    angle = dirs[parts[0]] !== undefined ? dirs[parts[0]] : parseFloat(parts[0]);
+    parts.shift();
+  }
+  if (parts.length < 2) return { error: '至少要两个色标' };
+  const stops = [];
+  for (const part of parts) {
+    const sm = /^(.+?)(?:\s+(-?[\d.]+)(%|px))?(?:\s+(-?[\d.]+)(%|px))?$/.exec(part);
+    if (!sm) return { error: '色标「' + part + '」看不懂' };
+    const color = sm[1].trim();
+    const pos = [];
+    if (sm[2] !== undefined) pos.push({ v: parseFloat(sm[2]), unit: sm[3] });
+    if (sm[4] !== undefined) pos.push({ v: parseFloat(sm[4]), unit: sm[5] });
+    if (!pos.length) pos.push(null);
+    for (const pp of pos) stops.push({ color, pos: pp });
+  }
+  return { repeating: !!m[1], angle, stops };
+}
 function resolveProps(raw, component) {
   const src = { ...(raw || {}) };
   let styleKeys = new Set();
@@ -770,6 +840,7 @@ function resolveProps(raw, component) {
   const props = {};
   for (const k in src) {
     let v = src[k];
+    if (PAINT_BOUND_PROPS.has(k) && isSignal(v)) { props[k] = v; continue; }
     if (typeof v === 'function' && !HANDLER_PROPS.has(k)) v = v();
     props[k] = resolveValue(v);
   }
@@ -777,8 +848,10 @@ function resolveProps(raw, component) {
   for (const k of styleKeys) {
     if (raw && k in raw && raw[k] !== undefined && raw[k] !== null && raw[k] !== false) {
       let direct = raw[k];
-      if (typeof direct === 'function' && !HANDLER_PROPS.has(k)) direct = direct();
-      direct = resolveValue(direct);
+      if (!(PAINT_BOUND_PROPS.has(k) && isSignal(direct))) {
+        if (typeof direct === 'function' && !HANDLER_PROPS.has(k)) direct = direct();
+        direct = resolveValue(direct);
+      }
       if (!Object.is(direct, props[k])) {
         throw new Error('prop 冲突：<' + component + '> 同时传了 ' + k + '=' + describeValue(direct)
           + ' 和 style 里的 ' + k + '=' + describeValue(props[k]) + '，请只留一个。');
@@ -801,6 +874,14 @@ function resolveProps(raw, component) {
           throw new Error('数值 prop 超出范围：<' + component + '> 的 weight 收到 ' + props[k]
             + '，字重只接受 1~1000 的数字或 normal / bold / bolder / lighter。');
         }
+      }
+    }
+    else if (PAINT_BOUND_PROPS.has(k) && isSignal(props[k])) {
+      const peeked = props[k].peek();
+      if (typeof peeked !== 'number' || !Number.isFinite(peeked)) {
+        throw new Error('数值 prop 传错了：<' + component + '> 的 ' + k
+          + ' 绑定的 AnimatedValue 当前值是 ' + describeValue(peeked)
+          + '，绘制绑定只接受数值 AnimatedValue（useAnimatedValue(0) 这类）。');
       }
     }
     else if (NUMERIC_PROPS.has(k) || (k === 'value' && component === 'Slider')) {
@@ -850,6 +931,28 @@ function resolveProps(raw, component) {
   }
   if (props.fit !== undefined) {
     props.fit = enumProp(component, 'fit', props.fit, ['cover', 'contain', 'fill']);
+  }
+  if (props.cursor !== undefined) {
+    props.cursor = enumProp(component, 'cursor', props.cursor,
+      ['default', 'pointer', 'text', 'grab', 'grabbing', 'not-allowed', 'move']);
+  }
+  if (props.transition !== undefined) {
+    props.transition = enumProp(component, 'transition', props.transition,
+      ['slide', 'fade', 'none']);
+  }
+  if (props.duration !== undefined && props.duration < 0) {
+    throw new Error('数值 prop 不能为负：<' + component + '> 的 duration 收到 '
+      + props.duration + '，转场时长是毫秒数，最小 0（0 = 无动画直接切）。');
+  }
+  if (props.scale !== undefined && (props.scaleX !== undefined || props.scaleY !== undefined)) {
+    throw new Error('prop 冲突：<' + component + '> 同时传了 scale 和 scaleX/scaleY，'
+      + '请只留一种：等比缩放用 scale，分轴缩放用 scaleX + scaleY。');
+  }
+  if (component === 'ScrollList' && props.rowHeight !== undefined
+      && props.estimatedRowHeight !== undefined) {
+    throw new Error('prop 冲突：<ScrollList> 同时传了 rowHeight（等高行）和 '
+      + 'estimatedRowHeight（变高行估算），两种模式只能选一种：'
+      + '行等高留 rowHeight，行变高留 estimatedRowHeight（实测修正、只画可见行）。');
   }
   /* 浮层定位校验（v1.3.0）：
    * - position: static（默认，流内）| relative（流内，只作 absolute
@@ -924,6 +1027,19 @@ function resolveProps(raw, component) {
   }
   /* 颜色必须是字符串（主题 token 或 CSS 颜色） */
   for (const k of Object.keys(props)) {
+    if (COLOR_PROPS.has(k) && typeof props[k] === 'string' && props[k].includes('gradient(')) {
+      const g = parseGradient(props[k]);
+      if (!g || g.error) {
+        throw new Error('prop 传错了：<' + component + '> 的 ' + k + ' 收到 ' + describeValue(props[k])
+          + '，渐变只支持 linear-gradient / repeating-linear-gradient 子集'
+          + (g && g.error ? '（' + g.error + '）' : '')
+          + '，如 background="repeating-linear-gradient(to right, #e4572e 0 14px, #3a6ea5 14px 28px)"。');
+      }
+      if (k === 'color') {
+        throw new Error('prop 传错了：<' + component + '> 的 color 不能是渐变（文字渐变暂不支持），'
+          + '渐变请用在 background 上。');
+      }
+    }
     if (COLOR_PROPS.has(k) && (typeof props[k] !== 'string' || props[k] === '')) {
       throw new Error('prop 传错了：<' + component + '> 的 ' + k + ' 收到 ' + describeValue(props[k])
         + '，颜色只接受字符串（主题 token 如 "accent"，或 CSS 颜色如 "#ff7a45"）；'
@@ -947,9 +1063,16 @@ function resolveProps(raw, component) {
         + '，只接受字符串。受控写法 value={draft.get()}；不想受控就别传 value，用内部状态。');
     }
   }
-  if (props.src !== undefined && (typeof props.src !== 'string' || props.src === '')) {
-    throw new Error('prop 传错了：<Image> 的 src 收到 ' + describeValue(props.src)
-      + '，只接受非空的图片地址字符串。');
+  if (props.src !== undefined) {
+    const srcOk = (typeof props.src === 'string' && props.src !== '')
+      || (props.src && typeof props.src === 'object'
+        && ((typeof props.src.slice === 'function' && typeof props.src.size === 'number')
+          || (typeof props.src.width === 'number' && typeof props.src.height === 'number')));
+    if (!srcOk) {
+      throw new Error('prop 传错了：<Image> 的 src 收到 ' + describeValue(props.src)
+        + '，只接受非空图片地址字符串、Blob（解密后的图片直接喂，不用转 base64）'
+        + '或 ImageBitmap。');
+    }
   }
   if (props.items !== undefined && !Array.isArray(props.items)) {
     throw new Error('prop 传错了：<ScrollList> 的 items 收到 ' + describeValue(props.items)
@@ -1019,6 +1142,98 @@ const NO_CHILDREN_HINTS = {
   Paw: '爪子大小用 size。'
 };
 
+/* ---------------- Navigator：页面栈（v1.4.0） ----------------
+ * <Navigator initial="home" screens={{ home: Home, settings: Settings }}
+ *            transition="slide" duration={280} hash />
+ * 页面组件收到 props.navigation（同 useNavigation()）与 props.route
+ * { name, params }；push(name, params) 传参、pop() 返回、replace 换顶、
+ * reset 回到单页。语义：
+ * - 保活：keepAlive 默认 true，栈内页面 useSignal 状态与滚动位置按
+ *   栈帧保留（pop 回去还在）；离屏页不展开/不绘制/不跑 useFrame。
+ *   keepAlive={false} 时被盖住的页在转场结束后销毁状态。
+ * - pop/replace 掉的帧转场结束后销毁其 hook/state，不泄漏。
+ * - 转场 slide（推入右滑入、返回左滑回）/ fade / none；转场中途
+ *   两页同画、命中只给顶页（防转场中误点下层）。
+ * - hash：hash={true} 时 push/pop 同步 location.hash（#/页名），
+ *   浏览器返回键触发 hashchange 自动 pop；不传则不碰地址栏。
+ * - 返回手势：左边缘（24px 内）按下右滑超 60px 自动 pop（canPop 时）。
+ */
+function navController(app, path, state, screens) {
+  if (state.controller) return state.controller;
+  const ctl = {
+    push(name, params) { ctl._go(name, params, 'push'); },
+    replace(name, params) { ctl._go(name, params, 'replace'); },
+    reset(name, params) {
+      if (!screens[name]) throw navUnknown(name, screens);
+      const old = state.stack;
+      state.stack = [{ name, params: params || {}, key: 'f' + (++state.seq) }];
+      state.transition = null;
+      old.forEach(fr => cleanupNavFrame(app, path, fr));
+      syncNavHash(state);
+      app.requestRender();
+    },
+    pop() {
+      if (state.stack.length <= 1) return false;
+      const from = state.stack[state.stack.length - 1];
+      const to = state.stack[state.stack.length - 2];
+      state.stack = state.stack.slice(0, -1);
+      startNavTransition(app, state, from, to, -1);
+      syncNavHash(state);
+      app.requestRender();
+      return true;
+    },
+    canPop() { return state.stack.length > 1; },
+    current() {
+      const top = state.stack[state.stack.length - 1];
+      return { name: top.name, params: top.params, depth: state.stack.length };
+    },
+    _go(name, params, mode) {
+      if (!screens[name]) throw navUnknown(name, screens);
+      const from = state.stack[state.stack.length - 1];
+      const to = { name, params: params || {}, key: 'f' + (++state.seq) };
+      state.stack = mode === 'replace'
+        ? [...state.stack.slice(0, -1), to] : [...state.stack, to];
+      startNavTransition(app, state, from, to, 1);
+      if (mode === 'replace') state.transition.destroyFrom = true;
+      syncNavHash(state);
+      app.requestRender();
+    }
+  };
+  state.controller = ctl;
+  return ctl;
+}
+function navUnknown(name, screens) {
+  const suggestion = suggestName(String(name), Object.keys(screens));
+  return new Error('导航传错了：没有叫 ' + describeValue(name) + ' 的页面，screens 里只有 '
+    + Object.keys(screens).join(' / ') + '。' + (suggestion ? '是不是想写 "' + suggestion + '"？' : ''));
+}
+function startNavTransition(app, state, from, to, dir) {
+  const type = state.transitionType || 'slide';
+  const duration = state.duration ?? 280;
+  if (type === 'none' || duration === 0 || prefersReducedMotion()) {
+    state.transition = null;
+    if (dir < 0 || state.keepAlive === false) cleanupNavFrame(app, state.path, from);
+    return;
+  }
+  state.transition = { from, to, dir, type, duration, start: performance.now(),
+    destroyFrom: dir < 0 || state.keepAlive === false };
+}
+function cleanupNavFrame(app, navPath, frame) {
+  if (!frame) return;
+  const prefix = navPath + '/page/' + frame.key;
+  for (const k of [...app.hookStore.keys()]) if (k.startsWith(prefix)) app.hookStore.delete(k);
+  for (const k of [...app.stateStore.keys()]) if (k.startsWith(prefix)) app.stateStore.delete(k);
+}
+function syncNavHash(state) {
+  if (!state.hashEnabled || typeof location === 'undefined') return;
+  const top = state.stack[state.stack.length - 1];
+  const target = '#/' + top.name;
+  if (location.hash !== target) {
+    state._hashWriting = true;
+    location.hash = target;
+    setTimeout(() => { state._hashWriting = false; }, 0);
+  }
+}
 function expand(app, vnode, path) {
   if (vnode === null || vnode === undefined || vnode === false || vnode === true) return null;
   if (typeof vnode === 'string' || typeof vnode === 'number') {
@@ -1072,6 +1287,57 @@ function expand(app, vnode, path) {
     }
     props.text = props.text !== undefined ? props.text : textOf(vnode.children);
     if (name === 'Button' && props.label !== undefined) props.text = props.label;
+  } else if (name === 'Navigator') {
+    if (hasMeaningfulChildren(vnode.children)) {
+      throw new Error('子节点传错了：<Navigator> 不接受子节点，页面用 screens={{ home: Home, ... }} 传。');
+    }
+    const screens = props.screens;
+    if (!screens || typeof screens !== 'object' || Array.isArray(screens)
+        || !Object.keys(screens).length) {
+      throw new Error('prop 传错了：<Navigator> 的 screens 收到 ' + describeValue(screens)
+        + '，只接受 { 页名: 页面组件函数 } 对象，如 screens={{ home: Home, settings: Settings }}。');
+    }
+    for (const [k, fn] of Object.entries(screens)) {
+      if (typeof fn !== 'function' || fn._builtin) {
+        throw new Error('prop 传错了：<Navigator> 的 screens.' + k + ' 收到 ' + describeValue(fn)
+          + '，页面必须是自定义组件函数（返回 JSX），不能是内置组件或普通值。');
+      }
+    }
+    const initial = props.initial !== undefined ? props.initial : Object.keys(screens)[0];
+    if (!screens[initial]) throw navUnknown(initial, screens);
+    const stateKey = path + '|Navigator|' + (vnode.key ?? '');
+    if (!app.stateStore.has(stateKey)) app.stateStore.set(stateKey, {});
+    const state = app.stateStore.get(stateKey);
+    state.path = path;
+    state.transitionType = props.transition || 'slide';
+    state.duration = props.duration ?? 280;
+    state.hashEnabled = !!props.hash;
+    state.keepAlive = props.keepAlive !== false;
+    if (!state.stack) {
+      state.seq = 0;
+      state.stack = [{ name: initial, params: {}, key: 'f0' }];
+      state.transition = null;
+    }
+    for (const fr of state.stack) if (!screens[fr.name]) throw navUnknown(fr.name, screens);
+    const controller = navController(app, path, state, screens);
+    state.controller = controller;
+    if (!app._navigators) app._navigators = new Map();
+    app._navigators.set(path, { state, controller });
+    const frames = state.transition
+      ? [state.transition.from, state.transition.to]
+      : [state.stack[state.stack.length - 1]];
+    app._navStack = app._navStack || [];
+    app._navStack.push(controller);
+    try {
+      children = frames.map(fr => {
+        const pageNode = expand(app,
+          jsx(screens[fr.name], { ...fr.params, navigation: controller,
+            route: { name: fr.name, params: fr.params } }),
+          path + '/page/' + fr.key);
+        if (pageNode) { pageNode._navFrame = fr.key; pageNode._navName = fr.name; }
+        return pageNode;
+      }).filter(Boolean);
+    } finally { app._navStack.pop(); }
   } else if (name === 'ScrollList') {
     const items = props.items || [];
     const renderItem = props.renderItem;
@@ -1131,6 +1397,13 @@ function expand(app, vnode, path) {
     children = expandChildren(app, vnode.children, path);
   }
   const node = makeNode(app, name, props, children, path, vnode.key);
+  if (name === 'Text' && props.selectable) {
+    if (!app._selectables) app._selectables = [];
+    app._selectables.push(node);
+  }
+  if (name === 'Navigator') {
+    node._navState = app._navigators.get(path).state;
+  }
   if (name === 'Switch') app._switches.push(node);
   if (name === 'ScrollList' || name === 'ScrollView') {
     app._scrollables.push(node);
@@ -1358,6 +1631,10 @@ function measure(app, node, availW, availH) {
     case 'Paw': size = { w: p.size || 44, h: p.size || 44 }; break;
     case 'Spacer': size = { w: p.w || 0, h: p.h || 0 }; break;
     case 'Image': size = { w: p.w ?? 120, h: p.h ?? 90 }; break;
+    case 'Navigator':
+      size = { w: isFinite(availW) ? Math.max(0, availW) : 300,
+               h: p.h ?? (isFinite(availH) ? Math.max(0, availH) : 240) };
+      break;
     case 'ScrollList': case 'ScrollView':
       /* 滚动容器自身尺寸：宽默认占满可用宽，高默认占满可用高（可用高无限时
        * 240）。所以嵌在 ScrollView 里的 ScrollList/ScrollView 不写 height
@@ -1419,7 +1696,12 @@ function measure(app, node, availW, availH) {
  */
 function isScrollable(node) { return node.type === 'ScrollList' || node.type === 'ScrollView'; }
 function contentHeightOf(node) {
-  if (node.type === 'ScrollList') return node.children.length * (node.props.rowHeight ?? 52);
+  if (node.type === 'ScrollList') {
+    if (node.props.estimatedRowHeight !== undefined) {
+      return node._contentH ?? node.children.length * node.props.estimatedRowHeight;
+    }
+    return node.children.length * (node.props.rowHeight ?? 52);
+  }
   return node._contentH || 0; /* ScrollView 在 layout 时算好 */
 }
 function maxScrollOf(node) {
@@ -1442,6 +1724,20 @@ function setScroll(app, node, v) {
   return clamped;
 }
 
+/* 每行在原文中的起始字符偏移（选字映射用）。wrapLines 的行是原文
+ * 子串（换行符被吃掉），顺序匹配即可还原偏移。 */
+function lineStartsOf(text, lines) {
+  const starts = [];
+  let pos = 0;
+  for (const line of lines) {
+    if (line === '') { starts.push(pos); if (text[pos] === '\n') pos++; continue; }
+    const idx = text.indexOf(line, pos);
+    starts.push(idx >= 0 ? idx : pos);
+    pos = (idx >= 0 ? idx : pos) + line.length;
+    if (text[pos] === '\n') pos++;
+  }
+  return starts;
+}
 /* env: { anchor, root } —— anchor 是当前 absolute 后代的定位基准框
  * （最近定位祖先的 border-box，或 ScrollView 内容盒，或根），
  * root 是根节点框（fixed 的基准）。没传 env 的入口（根、ScrollList
@@ -1451,6 +1747,12 @@ function layout(app, node, x, y, w, h, env) {
   const p = node.props;
   if (node.type === 'Text') {
     node._lines = wrapLines(app, p.text ?? '', p, w);
+    node._lineStarts = lineStartsOf(String(p.text ?? ''), node._lines);
+    return;
+  }
+  if (node.type === 'Navigator') {
+    /* 每页撑满 Navigator 框；转场偏移在 paint 时按进度平移 */
+    node.children.forEach(c => layout(app, c, x, y, w, h, env));
     return;
   }
   const ownEnv = env || { anchor: node.rect, root: node.rect };
@@ -1631,18 +1933,60 @@ function layoutFlex(app, node, x, y, w, h, env) {
 /* ---------------- 绘制 ---------------- */
 const imageCache = new Map();
 const liveApps = new Set();
-function loadImage(src) {
-  if (!imageCache.has(src)) {
-    const entry = { img: null, loaded: false };
-    if (typeof Image !== 'undefined' && typeof document !== 'undefined') {
-      const img = new document.defaultView.Image();
-      img.onload = () => { entry.loaded = true; liveApps.forEach(a => a.repaint()); };
-      img.src = src;
-      entry.img = img;
-    }
+/* Image src：URL 字符串 / Blob（object URL）/ ImageBitmap。
+ * onLoad/onError 按节点注册、只回调一次；失败画破图占位不静默。 */
+function loadImage(src, node) {
+  let entry = imageCache.get(src);
+  if (!entry) {
+    entry = { img: null, loaded: false, error: false, waiters: [] };
     imageCache.set(src, entry);
+    const done = (ok) => {
+      entry.loaded = ok; entry.error = !ok;
+      entry.waiters.splice(0).forEach(w => {
+        const fn = ok ? w.onLoad : w.onError;
+        if (typeof fn === 'function') fn();
+      });
+      liveApps.forEach(a => a.repaint());
+    };
+    entry._done = done;
+    if (src && typeof src === 'object' && typeof src.width === 'number'
+        && typeof src.slice !== 'function') {
+      entry.img = src; /* ImageBitmap / 已解码图片对象 */
+      entry.loaded = true;
+    } else if (typeof document !== 'undefined') {
+      /* 注意：库内 Image 是内置组件，遮蔽了全局 Image 构造器，
+       * 回退时必须走 globalThis.Image 并排除组件本身 */
+      const ImgCtor = (document.defaultView && document.defaultView.Image)
+        || (typeof globalThis !== 'undefined' && globalThis.Image
+          && globalThis.Image !== Image ? globalThis.Image : null);
+      if (!ImgCtor) {
+        entry.error = true;
+      } else {
+        const img = new ImgCtor();
+        img.onload = () => done(true);
+        img.onerror = () => done(false);
+        img.src = (src && typeof src === 'object' && typeof URL !== 'undefined'
+          && URL.createObjectURL) ? URL.createObjectURL(src) : src;
+        entry.img = img;
+      }
+    } else {
+      entry.error = true;
+    }
   }
-  return imageCache.get(src);
+  if (node && (node.props.onLoad || node.props.onError)) {
+    const wkey = node.path;
+    if (entry.loaded || entry.error) {
+      if (!entry._notified) entry._notified = new Set();
+      if (!entry._notified.has(wkey)) {
+        entry._notified.add(wkey);
+        const fn = entry.loaded ? node.props.onLoad : node.props.onError;
+        if (typeof fn === 'function') queueMicrotask(() => fn());
+      }
+    } else if (!entry.waiters.some(w => w.path === wkey)) {
+      entry.waiters.push({ path: wkey, onLoad: node.props.onLoad, onError: node.props.onError });
+    }
+  }
+  return entry;
 }
 
 function rr(ctx, x, y, w, h, r) {
@@ -1660,6 +2004,50 @@ function colorOf(app, v, fallback) {
   if (typeof v === 'string' && app.palette[v]) return app.palette[v];
   return v;
 }
+/* 背景填充：纯色/token 直接返回颜色；渐变字符串按矩形建 CanvasGradient。
+ * repeating 用色标周期平铺（把色标复制到覆盖全程）。 */
+function fillStyleFor(app, v, r, fallback) {
+  if (typeof v !== 'string' || !v.includes('gradient(')) return colorOf(app, v, fallback);
+  const g = parseGradient(v);
+  if (!g || g.error) return colorOf(app, fallback, fallback);
+  const ctx = app.ctx;
+  const rad = (g.angle - 90) * Math.PI / 180;
+  const dx = Math.cos(rad), dy = Math.sin(rad);
+  const len = Math.abs(r.w * dx) + Math.abs(r.h * dy) || 1;
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  const grad = ctx.createLinearGradient(cx - dx * len / 2, cy - dy * len / 2,
+    cx + dx * len / 2, cy + dy * len / 2);
+  const stops = g.stops.map(st => ({
+    color: colorOf(app, st.color, st.color),
+    pos: st.pos === null ? null : (st.pos.unit === 'px' ? st.pos.v / len : st.pos.v / 100)
+  }));
+  /* 无位置色标在首尾/相邻有位置之间均分 */
+  stops.forEach((st, i) => {
+    if (st.pos !== null) return;
+    if (i === 0) st.pos = 0;
+    else if (i === stops.length - 1) st.pos = 1;
+    else {
+      let j = i;
+      while (j < stops.length && stops[j].pos === null) j++;
+      const from = stops[i - 1].pos, to = j < stops.length ? stops[j].pos : 1;
+      st.pos = from + (to - from) * (1 / (j - i + 1));
+    }
+  });
+  if (g.repeating) {
+    const period = stops[stops.length - 1].pos - stops[0].pos;
+    if (period > 0 && period < 1) {
+      const base = [...stops];
+      for (let k = 1; stops[0].pos + k * period < 1; k++) {
+        base.forEach(st => stops.push({ color: st.color, pos: st.pos + k * period }));
+      }
+      stops.sort((a, b) => a.pos - b.pos);
+    }
+  }
+  stops.forEach(st => {
+    try { grad.addColorStop(Math.max(0, Math.min(1, st.pos)), st.color); } catch (_) {}
+  });
+  return grad;
+}
 
 function paint(app, node) {
   /* fixed 逃逸祖先 clip/offset/opacity 与滚动：先收集，整棵树画完
@@ -1671,16 +2059,55 @@ function paint(app, node) {
     return;
   }
   const ctx = app.ctx, C = app.palette, p = node.props, r = node.rect;
-  const alpha = p.opacity;
-  const hasOffset = !!(p.offsetX || p.offsetY);
-  if (alpha !== undefined || hasOffset) {
+  /* 绘制绑定：offset/opacity/rotate/scale 可绑 AnimatedValue，
+   * paint 时 peek 取值——动画帧只重绘，不重展开、不重布局。 */
+  const alpha = paintValue(p.opacity, undefined);
+  const offX = paintValue(p.offsetX, 0), offY = paintValue(p.offsetY, 0);
+  const rotate = paintValue(p.rotate, 0);
+  const scaleX = paintValue(p.scaleX, paintValue(p.scale, 1));
+  const scaleY = paintValue(p.scaleY, paintValue(p.scale, 1));
+  const hasTransform = !!(offX || offY || rotate || scaleX !== 1 || scaleY !== 1);
+  if (alpha !== undefined || hasTransform) {
     ctx.save();
     if (alpha !== undefined) ctx.globalAlpha *= Math.max(0, Math.min(1, alpha));
-    /* offsetX/offsetY：只挪绘制位置、不参与布局，动画/浮层靠它；
-     * 命中测试同步跟随（见 hitTest），邻居布局不受影响。 */
-    if (hasOffset) ctx.translate(p.offsetX || 0, p.offsetY || 0);
+    if (offX || offY) ctx.translate(offX, offY);
+    if (rotate || scaleX !== 1 || scaleY !== 1) {
+      ctx.translate(r.x + r.w / 2, r.y + r.h / 2);
+      if (rotate) ctx.rotate(rotate * Math.PI / 180);
+      if (scaleX !== 1 || scaleY !== 1) ctx.scale(scaleX, scaleY);
+      ctx.translate(-(r.x + r.w / 2), -(r.y + r.h / 2));
+    }
   }
   switch (node.type) {
+    case 'Navigator': {
+      if (p.bg !== undefined) {
+        rr(ctx, r.x, r.y, r.w, r.h, p.radius || 0);
+        ctx.fillStyle = fillStyleFor(app, p.bg, r, C.bg);
+        ctx.fill();
+      }
+      ctx.save();
+      rr(ctx, r.x, r.y, r.w, r.h, p.radius || 0); ctx.clip();
+      const tr = node._navState && node._navState.transition;
+      if (tr && node.children.length === 2) {
+        const t = Math.max(0, Math.min(1, (performance.now() - tr.start) / tr.duration));
+        const e = EASINGS.easeOut(t);
+        const [fromPage, toPage] = node.children;
+        ctx.save();
+        if (tr.type === 'fade') ctx.globalAlpha *= 1 - e;
+        else ctx.translate(tr.dir > 0 ? -e * r.w * 0.3 : -(1 - e) * r.w * 0.3, 0);
+        paint(app, fromPage);
+        ctx.restore();
+        ctx.save();
+        if (tr.type === 'fade') ctx.globalAlpha *= e;
+        else ctx.translate(tr.dir > 0 ? (1 - e) * r.w : -(1 - e) * r.w, 0);
+        paint(app, toPage);
+        ctx.restore();
+      } else {
+        node.children.forEach(c => paint(app, c));
+      }
+      ctx.restore();
+      break;
+    }
     case 'Column': case 'Row': case 'View': case 'Fragment': {
       /* 顺序：shadow+background（不被自己的 clip 裁）→ 子节点
        * （clip 时裁到圆角矩形，嵌套 clip 叠加；absolute 子节点也
@@ -1688,7 +2115,7 @@ function paint(app, node) {
       if (p.bg !== undefined) {
         if (p.shadow) { ctx.save(); ctx.shadowColor = C.shadow; ctx.shadowBlur = 18; ctx.shadowOffsetY = 6; }
         rr(ctx, r.x, r.y, r.w, r.h, p.radius || 0);
-        ctx.fillStyle = colorOf(app, p.bg, C.card);
+        ctx.fillStyle = fillStyleFor(app, p.bg, r, C.card);
         ctx.fill();
         if (p.shadow) ctx.restore();
       }
@@ -1714,6 +2141,25 @@ function paint(app, node) {
       ctx.textBaseline = 'middle';
       const lh = p.lineHeight || Math.round((p.size || 15) * 1.45);
       const lines = node._lines || [String(p.text ?? '')];
+      /* 选字高亮（selectable Text）：按行画选区矩形，文字画在其上 */
+      const selRange = selectionRangeFor(app, node);
+      if (selRange) {
+        const starts = node._lineStarts || lineStartsOf(String(p.text ?? ''), lines);
+        ctx.fillStyle = 'rgba(255,122,69,0.35)';
+        lines.forEach((raw, idx) => {
+          const ls = starts[idx], le = ls + raw.length;
+          const a = Math.max(selRange[0], ls), b = Math.min(selRange[1], le);
+          if (b <= a) return;
+          let tx = r.x;
+          const tw = ctx.measureText(raw).width;
+          if (p.align === 'center') tx = r.x + (r.w - tw) / 2;
+          else if (p.align === 'right') tx = r.x + r.w - tw;
+          const x1 = tx + ctx.measureText(raw.slice(0, a - ls)).width;
+          const x2 = tx + ctx.measureText(raw.slice(0, b - ls)).width;
+          ctx.fillRect(x1, r.y + lh * idx + 2, Math.max(2, x2 - x1), lh - 4);
+        });
+        ctx.fillStyle = colorOf(app, p.color, C.ink);
+      }
       lines.forEach((raw, idx) => {
         const line = (!p.wrap && ctx.measureText(raw).width > r.w) ? ellipsize(app, raw, p, r.w) : raw;
         let tx = r.x;
@@ -1746,7 +2192,7 @@ function paint(app, node) {
       break;
     }
     case 'Button': {
-      const pressed = app.ui.pressedPath === node.path;
+      const pressed = !p.disabled && app.ui.pressedPath === node.path;
       const hover = app.ui.hoverPath === node.path;
       ctx.save();
       if (pressed) {
@@ -1770,6 +2216,7 @@ function paint(app, node) {
         ctx.fillStyle = colorOf(app, p.background || p.bg, hover ? C.rowHover : C.chip); ctx.fill();
         rr(ctx, r.x + .5, r.y + .5, r.w - 1, r.h - 1, radius); ctx.strokeStyle = C.line; ctx.stroke();
       }
+      if (p.disabled) ctx.globalAlpha *= 0.45;
       ctx.font = fontOf({ size: p.size || 15, weight: 600 });
       ctx.fillStyle = colorOf(app, p.color, ghost ? C.ink : C.accentInk);
       ctx.textBaseline = 'middle';
@@ -1857,19 +2304,33 @@ function paint(app, node) {
       const radius = p.radius || 0;
       rr(ctx, r.x, r.y, r.w, r.h, radius);
       ctx.fillStyle = colorOf(app, p.background || p.bg, C.chip); ctx.fill();
-      const entry = p.src ? loadImage(p.src) : null;
+      const entry = p.src ? loadImage(p.src, node) : null;
       if (entry && entry.loaded && entry.img) {
         const img = entry.img;
         ctx.save();
         rr(ctx, r.x, r.y, r.w, r.h, radius); ctx.clip();
         const fit = p.fit || 'cover';
         const scale = fit === 'contain'
-          ? Math.min(r.w / img.naturalWidth, r.h / img.naturalHeight)
-          : Math.max(r.w / img.naturalWidth, r.h / img.naturalHeight);
-        const dw = fit === 'fill' ? r.w : img.naturalWidth * scale;
-        const dh = fit === 'fill' ? r.h : img.naturalHeight * scale;
+          ? Math.min(r.w / (img.naturalWidth || img.width), r.h / (img.naturalHeight || img.height))
+          : Math.max(r.w / (img.naturalWidth || img.width), r.h / (img.naturalHeight || img.height));
+        const dw = fit === 'fill' ? r.w : (img.naturalWidth || img.width) * scale;
+        const dh = fit === 'fill' ? r.h : (img.naturalHeight || img.height) * scale;
         ctx.drawImage(img, r.x + (r.w - dw) / 2, r.y + (r.h - dh) / 2, dw, dh);
         ctx.restore();
+      } else if (entry && entry.error) {
+        /* 加载失败不静默：破图占位 + onError 回调 */
+        ctx.strokeStyle = C.faint;
+        ctx.beginPath();
+        ctx.moveTo(r.x + 8, r.y + 8); ctx.lineTo(r.x + r.w - 8, r.y + r.h - 8);
+        ctx.moveTo(r.x + r.w - 8, r.y + 8); ctx.lineTo(r.x + 8, r.y + r.h - 8);
+        ctx.stroke();
+        if (r.w >= 72 && r.h >= 36) {
+          ctx.font = fontOf({ size: 11 });
+          ctx.fillStyle = C.sub;
+          ctx.textBaseline = 'middle';
+          const msg = '图片加载失败';
+          ctx.fillText(msg, r.x + (r.w - ctx.measureText(msg).width) / 2, r.y + r.h / 2);
+        }
       }
       break;
     }
@@ -1877,7 +2338,7 @@ function paint(app, node) {
     case 'ScrollView': paintScrollView(app, node); break;
     default: break;
   }
-  if (alpha !== undefined || hasOffset) ctx.restore();
+  if (alpha !== undefined || hasTransform) ctx.restore();
 }
 function inputValue(node) {
   return node.props.value !== undefined ? String(node.props.value ?? '') : (node.state.value || '');
@@ -1889,11 +2350,71 @@ function switchChecked(node) {
   return node.props.checked !== undefined ? !!node.props.checked : !!node.state.checked;
 }
 
+/* ---------------- 文字选中（v1.4.0） ----------------
+ * <Text selectable> opt-in（默认不可选，不抢点击/滚动）。
+ * 选区跨 selectable Text 节点（按展开顺序），锚点/焦点是
+ * { path, offset }。手势规则：
+ * - 鼠标/笔：在 selectable 文字上拖拽选字，抑制滚动拖拽与 click；
+ * - 触摸：拖拽照常滚动列表，长按 selectable 文字进入选字（选词），
+ *   之后拖动扩选，松手保留选区；长按选字优先于祖先 onLongPress；
+ * - 点空白/点不可选区域清选区；Ctrl/Cmd+C 复制（无 Input 聚焦时）。
+ * app.getSelectionText() / app.copySelection() / app.clearSelection()。 */
+function selectionRangeFor(app, node) {
+  const sel = app._selection;
+  if (!sel || !sel.anchor || !sel.focus) return null;
+  const order = app._selectables || [];
+  const ai = order.findIndex(n => n.path === sel.anchor.path);
+  const fi = order.findIndex(n => n.path === sel.focus.path);
+  const ni = order.findIndex(n => n.path === node.path);
+  if (ai < 0 || fi < 0 || ni < 0) return null;
+  const [lo, hi] = (ai < fi || (ai === fi && sel.anchor.offset <= sel.focus.offset))
+    ? [{ i: ai, o: sel.anchor.offset }, { i: fi, o: sel.focus.offset }]
+    : [{ i: fi, o: sel.focus.offset }, { i: ai, o: sel.anchor.offset }];
+  if (ni < lo.i || ni > hi.i) return null;
+  const len = String(node.props.text ?? '').length;
+  return [ni === lo.i ? lo.o : 0, ni === hi.i ? hi.o : len];
+}
+function selectionTextOf(app) {
+  const sel = app._selection;
+  if (!sel || !sel.anchor || !sel.focus) return '';
+  const parts = [];
+  for (const node of (app._selectables || [])) {
+    const range = selectionRangeFor(app, node);
+    if (range && range[1] > range[0]) {
+      parts.push(String(node.props.text ?? '').slice(range[0], range[1]));
+    }
+  }
+  return parts.join('\n');
+}
+function charOffsetAt(app, node, x, y) {
+  const p = node.props, r = node.rect, ctx = app.ctx;
+  const lh = p.lineHeight || Math.round((p.size || 15) * 1.45);
+  const lines = node._lines || [String(p.text ?? '')];
+  const starts = node._lineStarts || lineStartsOf(String(p.text ?? ''), lines);
+  let idx = Math.floor((y - r.y) / lh);
+  idx = Math.max(0, Math.min(lines.length - 1, idx));
+  const raw = lines[idx];
+  ctx.font = fontOf(p);
+  let tx = r.x;
+  const tw = ctx.measureText(raw).width;
+  if (p.align === 'center') tx = r.x + (r.w - tw) / 2;
+  else if (p.align === 'right') tx = r.x + r.w - tw;
+  let lo = 0, hi = raw.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const wMid = ctx.measureText(raw.slice(0, mid)).width;
+    const wNext = ctx.measureText(raw.slice(0, mid + 1)).width;
+    if (x < tx + (wMid + wNext) / 2) hi = mid; else lo = mid + 1;
+  }
+  return starts[idx] + lo;
+}
 function paintList(app, node) {
   const ctx = app.ctx, C = app.palette, p = node.props, r = node.rect;
   const radius = p.radius !== undefined ? p.radius : 18;
-  rr(ctx, r.x, r.y, r.w, r.h, radius);
-  ctx.fillStyle = colorOf(app, p.background || p.bg, C.card); ctx.fill();
+  if (p.bg !== undefined || p.background !== undefined || p.border !== false) {
+    rr(ctx, r.x, r.y, r.w, r.h, radius);
+    ctx.fillStyle = fillStyleFor(app, p.background || p.bg, r, C.card); ctx.fill();
+  }
   if (p.border !== false && p.borderWidth !== 0) {
     rr(ctx, r.x + .5, r.y + .5, r.w - 1, r.h - 1, radius);
     ctx.strokeStyle = C.line;
@@ -1901,44 +2422,92 @@ function paintList(app, node) {
     ctx.stroke();
     ctx.lineWidth = 1;
   }
-  const rh = p.rowHeight ?? 52;
   const rows = node.children;
-  const contentH = rows.length * rh;
+  const variable = p.estimatedRowHeight !== undefined;
+  /* 变高行虚拟化（v1.4.0）：estimatedRowHeight 先估总高，未测行用
+   * 估算、可见行实测后修正缓存（按行 key + 列表宽）；实测与估算
+   * 差值若发生在视口上方，同步修正 scrollY 锚定内容不跳。
+   * 等高模式 rowHeight 行为不变。两种都只布局/绘制可见行。 */
+  let heights, offsets, contentH;
+  if (variable) {
+    const keysSig = rows.map(row => String(row.key ?? '')).join('|');
+    if (node.state._rowKeysSig !== keysSig || node.state._rowWidth !== r.w) {
+      node.state._rowKeysSig = keysSig;
+      node.state._rowWidth = r.w;
+      node.state._rowHeights = new Map();
+    }
+    const cache = node.state._rowHeights;
+    heights = rows.map((row, idx) => {
+      const key = row.key !== undefined ? row.key : idx;
+      return cache.has(key) ? cache.get(key) : p.estimatedRowHeight;
+    });
+    offsets = new Array(rows.length + 1);
+    offsets[0] = 0;
+    for (let i = 0; i < rows.length; i++) offsets[i + 1] = offsets[i] + heights[i];
+    contentH = offsets[rows.length];
+    node._contentH = contentH;
+  } else {
+    const rh = p.rowHeight ?? 52;
+    heights = rows.map(() => rh);
+    offsets = rows.map((_, i) => i * rh).concat([rows.length * rh]);
+    contentH = rows.length * rh;
+    node._contentH = contentH;
+  }
   if (p.scrollTop === undefined) {
     node.state.scrollY = Math.max(0, Math.min(node.state.scrollY || 0, maxScrollOf(node)));
   }
-  const scrollY = scrollYOf(node);
-  node._scrollY = scrollY;
-  const first = Math.max(0, Math.floor(scrollY / rh));
-  const last = Math.min(rows.length - 1, Math.ceil((scrollY + r.h) / rh));
+  let scrollY = scrollYOf(node);
+  /* 二分找首个可见行 */
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid + 1] <= scrollY) lo = mid + 1; else hi = mid;
+  }
+  const first = Math.min(lo, Math.max(0, rows.length - 1));
   node._visibleRows = [];
-  app.stats.visibleRows = Math.max(0, last - first + 1);
   ctx.save();
   rr(ctx, r.x + 1, r.y + 1, r.w - 2, r.h - 2, Math.max(0, radius - 1)); ctx.clip();
-  for (let idx = first; idx <= last; idx++) {
+  let anchorAdjust = 0;
+  for (let idx = first; idx < rows.length; idx++) {
+    const rowTop = offsets[idx] + anchorAdjust;
+    if (rowTop - scrollY > r.h) break;
     const row = rows[idx];
-    const ry = r.y + idx * rh - scrollY;
+    const rm = margin4(row.props);
+    const rowW = row.props.w !== undefined ? row.props.w : Math.max(0, r.w - rm.l - rm.r);
+    let slotH = heights[idx];
+    if (variable) {
+      const measured = measure(app, row, rowW, Infinity).h + rm.t + rm.b;
+      const actual = row.props.h !== undefined ? row.props.h + rm.t + rm.b : measured;
+      if (Math.abs(actual - slotH) > 0.5) {
+        const key = row.key !== undefined ? row.key : idx;
+        node.state._rowHeights.set(key, actual);
+        /* 修正发生在当前行：其后行整体平移；若修正行在锚点行之前
+         * （first 行本身部分可见时不调，避免跳动），调 scrollY 锚定 */
+        heights[idx] = actual;
+        slotH = actual;
+        node._contentH += actual - (offsets[idx + 1] - offsets[idx]);
+      }
+    }
+    const ry = r.y + rowTop - scrollY;
     if (app.ui.hoverRowPath === row.path && row.props.bg === undefined && row.props.background === undefined) {
       ctx.fillStyle = C.rowHover;
-      ctx.fillRect(r.x, ry, r.w, rh);
+      ctx.fillRect(r.x, ry, r.w, slotH);
     }
-    /* 行上的 margin 在 rowHeight 槽位内生效（内缩），不改变行高与滚动总高；
-     * 行显式 width/height 也在槽位内生效 */
-    const rm = margin4(row.props);
-    /* 行内 absolute 的基准默认是行槽位（行写 relative 则是行框）；
-     * fixed 相对根。行本身不能 absolute/zIndex（expand 时已报错） */
-    layout(app, row, r.x + rm.l, ry + rm.t,
-      row.props.w !== undefined ? row.props.w : Math.max(0, r.w - rm.l - rm.r),
-      row.props.h !== undefined ? row.props.h : Math.max(0, rh - rm.t - rm.b),
-      { anchor: { x: r.x, y: ry, w: r.w, h: rh },
+    layout(app, row, r.x + rm.l, ry + rm.t, rowW,
+      Math.max(0, slotH - rm.t - rm.b),
+      { anchor: { x: r.x, y: ry, w: r.w, h: slotH },
         root: app.root ? app.root.rect : r });
     node._visibleRows.push(row);
     paint(app, row);
     if (p.divider !== false && idx < rows.length - 1) {
       ctx.strokeStyle = C.line; ctx.beginPath();
-      ctx.moveTo(r.x + 16, ry + rh - .5); ctx.lineTo(r.x + r.w - 16, ry + rh - .5); ctx.stroke();
+      ctx.moveTo(r.x + 16, ry + slotH - .5); ctx.lineTo(r.x + r.w - 16, ry + slotH - .5); ctx.stroke();
     }
+    /* 本行实测修正影响后续行位置 */
+    anchorAdjust += slotH - (offsets[idx + 1] - offsets[idx]);
   }
+  node._scrollY = scrollY;
+  app.stats.visibleRows = node._visibleRows.length;
   ctx.restore();
   paintScrollbar(app, node);
 }
@@ -2012,8 +2581,8 @@ function hitTest(node, x, y, path, ox, oy, inFixed) {
   /* fixed 子树由 hitTestTop 单独测（逃逸祖先 offset/clip/滚动）；
    * 已经在 fixed 子树里时，嵌套 fixed 随父一起测 */
   if (node.props.position === 'fixed' && !inFixed) return null;
-  ox = (ox || 0) + (node.props.offsetX || 0);
-  oy = (oy || 0) + (node.props.offsetY || 0);
+  ox = (ox || 0) + paintValue(node.props.offsetX, 0);
+  oy = (oy || 0) + paintValue(node.props.offsetY, 0);
   const r = node.rect;
   const shifted = { x: r.x + ox, y: r.y + oy, w: r.w, h: r.h };
   const inside = node.props.clip
@@ -2021,6 +2590,15 @@ function hitTest(node, x, y, path, ox, oy, inFixed) {
     : (x >= shifted.x && x <= shifted.x + shifted.w
        && y >= shifted.y && y <= shifted.y + shifted.h);
   const myPath = [...path, node];
+  if (node.type === 'Navigator') {
+    if (!inside) return null;
+    const top = node.children[node.children.length - 1];
+    if (top) {
+      const hit = hitTest(top, x, y, myPath, ox, oy, inFixed);
+      if (hit) return hit;
+    }
+    return { node, path: myPath };
+  }
   if (node.type === 'ScrollList') {
     if (!inside) return null;
     const rows = node._visibleRows || [];
@@ -2050,7 +2628,8 @@ function collectFixed(node, path, out) {
     out.push({ node, path: myPath });
     return; /* 嵌套 fixed 随父子树测，不再单独收集 */
   }
-  const kids = node.type === 'ScrollList' ? (node._visibleRows || []) : node.children;
+  const kids = node.type === 'ScrollList' ? (node._visibleRows || [])
+    : node.type === 'Navigator' ? node.children.slice(-1) : node.children;
   kids.forEach(c => collectFixed(c, myPath, out));
 }
 function hitTestTop(app, x, y) {
@@ -2125,13 +2704,25 @@ function createApp(canvas, rootInput, options) {
           caret: 0, selStart: 0, selEnd: 0, composing: false },
     stateStore: new Map(),
     hookStore: new Map(),
-    stats: { fps: 60, paints: 0, visibleRows: 0 },
+    stats: { fps: 60, paints: 0, visibleRows: 0, renders: 0, layouts: 0 },
     particles: [],
     _switches: [], _scrollables: [],
     _frameCbs: new Map(), _tweens: new Set(), _renderGen: 0,
     _needsLayout: true, _needsPaint: true, _destroyed: false,
     _focusedNode: null, _dragging: null, _downHit: null, _downPos: null, _moved: false,
     _fixedQueue: [], _paintingFixed: false,
+    _selectables: [], _selection: null, _selecting: null, _navStack: [], _navigators: new Map(),
+    getSelectionText() { return selectionTextOf(app); },
+    clearSelection() { app._selection = null; app.repaint(); },
+    copySelection() {
+      const text = selectionTextOf(app);
+      if (!text) return Promise.resolve(false);
+      if (typeof navigator !== 'undefined' && navigator.clipboard
+          && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text).then(() => true, () => false);
+      }
+      return Promise.resolve(false);
+    },
     _activePointerId: null, _longPress: null, _longPressFired: false,
     _suppressContextMenuUntil: 0,
     repaint() { app._needsPaint = true; },
@@ -2161,6 +2752,12 @@ function createApp(canvas, rootInput, options) {
       canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('wheel', onWheel);
+      if (typeof document !== 'undefined' && document.removeEventListener) {
+        document.removeEventListener('keydown', onCopyKey);
+      }
+      if (typeof window !== 'undefined' && window.removeEventListener) {
+        window.removeEventListener('hashchange', onHashChange);
+      }
       document.removeEventListener('selectionchange', onSelectionChange);
       if (app._hiddenInput && app._hiddenInput.parentNode && app._hiddenInput.parentNode.removeChild) {
         app._hiddenInput.parentNode.removeChild(app._hiddenInput);
@@ -2224,6 +2821,8 @@ function createApp(canvas, rootInput, options) {
     try {
       app._switches = [];
       app._scrollables = [];
+      app._selectables = [];
+      app.stats.renders++;
       const vnode = typeof rootInput === 'function' ? jsx(rootInput, {}) : rootInput;
       app.root = expand(app, vnode, 'root')
         || makeNode(app, 'View', {}, [], 'root', undefined);
@@ -2356,7 +2955,18 @@ function createApp(canvas, rootInput, options) {
     if (app.ui.focusedPath) animating = true; /* 光标闪烁 */
     if (app._focusedNode && app._focusedNode.state.shakeUntil > now) animating = true;
 
+    if (app._navigators) {
+      app._navigators.forEach(({ state }) => {
+        const tr = state.transition;
+        if (tr && now - tr.start >= tr.duration) {
+          state.transition = null;
+          if (tr.destroyFrom) cleanupNavFrame(app, state.path, tr.from);
+          app.requestRender();
+        } else if (tr) animating = true;
+      });
+    }
     if (app._needsLayout && app.root) {
+      app.stats.layouts++;
       /* 根节点撑满 canvas，width/height 不生效；margin 例外，会让根节点内缩 */
       const rm = margin4(app.root.props);
       layout(app, app.root, rm.l, rm.t,
@@ -2503,6 +3113,7 @@ function createApp(canvas, rootInput, options) {
     app._activePointerId = e.pointerId;
     app._downHit = hit;
     app._downPos = { x, y };
+    app._edgeBack = x < 24 ? { x, y } : null;
     app._moved = false;
     app._longPressFired = false;
     app._scrollables.forEach(l => { l.state.scrollVel = 0; });
@@ -2528,7 +3139,37 @@ function createApp(canvas, rootInput, options) {
           }
         }
       }
-      armLongPress(e, hit, x, y);
+      /* 选字：鼠标/笔拖拽选，触摸长按选词后拖扩（优先于滚动与
+       * 祖先 onLongPress）；点不可选区域清选区 */
+      const selNode = [...hit.path].reverse()
+        .find(nd => nd.type === 'Text' && nd.props.selectable);
+      if (selNode && (e.pointerType === 'mouse' || e.pointerType === 'pen' || !e.pointerType)) {
+        app._dragging = null;
+        app._selecting = { anchor: { path: selNode.path, offset: charOffsetAt(app, selNode, x, y) },
+          active: false, pointerId: e.pointerId };
+        app._selection = null;
+      } else if (selNode && e.pointerType === 'touch') {
+        app._selectTimer = setTimeout(() => {
+          const text = String(selNode.props.text ?? '');
+          const off = charOffsetAt(app, selNode, x, y);
+          let a = off, b = off;
+          while (a > 0 && !/\s/.test(text[a - 1])) a--;
+          while (b < text.length && !/\s/.test(text[b])) b++;
+          if (a === b) { a = Math.max(0, off - 1); b = Math.min(text.length, off + 1); }
+          app._selection = { anchor: { path: selNode.path, offset: a },
+            focus: { path: selNode.path, offset: b } };
+          app._selecting = { anchor: { path: selNode.path, offset: a },
+            active: true, pointerId: e.pointerId };
+          app._dragging = null;
+          app._longPressFired = true;
+          app._suppressContextMenuUntil = Date.now() + 700;
+          cancelLongPress();
+          app.repaint();
+        }, 450);
+      } else {
+        app._selection = null;
+      }
+      if (!(selNode && e.pointerType === 'touch')) armLongPress(e, hit, x, y);
       dispatch(app, hit, 'onPointerDown', evOf(e, x, y, hit));
     }
     app.repaint();
@@ -2541,6 +3182,43 @@ function createApp(canvas, rootInput, options) {
       const dist = Math.hypot(x - app._downPos.x, y - app._downPos.y);
       if (dist > 7) app._moved = true;
       if (dist > 10) cancelLongPress();
+    }
+    if (pressed && app._edgeBack && x - app._edgeBack.x > 60
+        && Math.abs(y - app._edgeBack.y) < 80) {
+      const navs = [...(app._navigators || new Map()).values()];
+      const target = navs.find(n => n.controller.canPop());
+      if (target) {
+        app._edgeBack = null;
+        app._moved = true;
+        app._dragging = null;
+        cancelLongPress();
+        target.controller.pop();
+        return;
+      }
+      app._edgeBack = null;
+    }
+    if (pressed && app._selecting && e.pointerId === app._selecting.pointerId) {
+      const dist = app._downPos ? Math.hypot(x - app._downPos.x, y - app._downPos.y) : 0;
+      if (dist > 4) app._selecting.active = true;
+      if (app._selecting.active) {
+        cancelLongPress();
+        const hit2 = hitTestTop(app, x, y);
+        let node2 = hit2 ? [...hit2.path].reverse()
+          .find(nd => nd.type === 'Text' && nd.props.selectable) : null;
+        if (!node2 && app._selectables.length) {
+          node2 = app._selectables.reduce((best, nd) => {
+            const dy = y < nd.rect.y ? nd.rect.y - y
+              : y > nd.rect.y + nd.rect.h ? y - nd.rect.y - nd.rect.h : 0;
+            return !best || dy < best.dy ? { nd, dy } : best;
+          }, null).nd;
+        }
+        if (node2) {
+          app._selection = { anchor: app._selecting.anchor,
+            focus: { path: node2.path, offset: charOffsetAt(app, node2, x, y) } };
+          app.repaint();
+        }
+        return;
+      }
     }
     const drag = pressed ? app._dragging : null;
     if (drag && drag.kind === 'slider') {
@@ -2578,7 +3256,11 @@ function createApp(canvas, rootInput, options) {
         const clickable = hit && (typeof hit.node.props.onClick === 'function'
           || typeof hit.node.props.onLongPress === 'function'
           || typeof hit.node.props.onContextMenu === 'function');
+        const cursorNode = hit ? [...hit.path].reverse().find(nd => nd.props.cursor) : null;
         canvas.style.cursor = !hit ? 'default'
+          : hit.node.props.disabled ? 'not-allowed'
+          : cursorNode ? cursorNode.props.cursor
+          : hit.node.type === 'Text' && hit.node.props.selectable ? 'text'
           : ['Button', 'Switch', 'Slider', 'ScrollList', 'ScrollView'].includes(hit.node.type) || clickable ? 'pointer'
           : hit.node.type === 'Input' ? 'text' : 'default';
         app.repaint();
@@ -2595,6 +3277,10 @@ function createApp(canvas, rootInput, options) {
     }
     if (app._activePointerId !== null && e.pointerId !== app._activePointerId) return;
     cancelLongPress();
+    if (app._selectTimer) { clearTimeout(app._selectTimer); app._selectTimer = null; }
+    if (app._selecting && app._selecting.active) app._moved = true;
+    app._selecting = null;
+    app._edgeBack = null;
     const drag = app._dragging;
     if (!cancelled && drag && drag.kind === 'scroll' && app._moved) {
       const s = drag.samples;
@@ -2609,7 +3295,7 @@ function createApp(canvas, rootInput, options) {
     }
     if (!cancelled && !app._moved && !app._longPressFired && app._downHit && app.root) {
       const hit = hitTestTop(app, x, y);
-      if (hit && hit.node.path === app._downHit.node.path) {
+      if (hit && hit.node.path === app._downHit.node.path && !hit.node.props.disabled) {
         if (hit.node.type === 'Switch') {
           const next = !switchChecked(hit.node);
           if (hit.node.props.checked === undefined) hit.node.state.checked = next;
@@ -2679,6 +3365,30 @@ function createApp(canvas, rootInput, options) {
     }
     if (consumed) e.preventDefault();
   }
+  function onCopyKey(e) {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')
+        && !app.ui.focusedPath && selectionTextOf(app)) {
+      e.preventDefault();
+      app.copySelection();
+    }
+  }
+  function onHashChange() {
+    if (typeof location === 'undefined' || !app._navigators) return;
+    app._navigators.forEach(({ state, controller }) => {
+      if (!state.hashEnabled || state._hashWriting) return;
+      const name = location.hash.replace(/^#\//, '');
+      const top = state.stack[state.stack.length - 1];
+      if (!name || name === top.name) return;
+      const below = state.stack[state.stack.length - 2];
+      if (below && below.name === name) controller.pop();
+    });
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('keydown', onCopyKey);
+  }
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('hashchange', onHashChange);
+  }
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
@@ -2736,6 +3446,7 @@ return {
   VERSION, signal, computed, effect, useSignal, useApp, useFrame, useAnimatedValue, EASINGS,
   jsx, jsxs, h, createElement, Fragment,
   Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw,
+  Navigator, useNavigation,
   createApp, render, transformJSX
 };
 })();
@@ -2746,6 +3457,7 @@ export const {
   VERSION, signal, computed, effect, useSignal, useApp, useFrame, useAnimatedValue, EASINGS,
   jsx, jsxs, h, createElement, Fragment,
   Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw,
+  Navigator, useNavigation,
   createApp, render, transformJSX
 } = CanvasUI;
 export default CanvasUI;

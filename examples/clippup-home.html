@@ -30,9 +30,9 @@
   <button onclick="__clippup.failSync()">⚠️ 同步失败</button>
   <button onclick="__clippup.toIdle()">💤 回到空闲</button>
 </div>
-<p>动画用 useFrame / useAnimatedValue / offsetX/offsetY；浮层（底部菜单遮罩、Toast）
-用 v1.3.0 的 position="fixed"，长按菜单用真 onLongPress（右键也可），航空信条纹贴卡片
-顶边靠 clip 裁圆角。长按一条信件试试，点菜单外任意处关闭。</p>
+<p>v1.4.0：首页→设置是真 Navigator 页面栈（滑入转场、左边缘右滑返回）；历史是
+ScrollList 变高行虚拟化；信件文字可拖拽选中复制局部（Ctrl/Cmd+C）；小狗动画绑
+AnimatedValue 走绘制快路径不重排版；条纹是一节点渐变。长按一条信件出菜单。</p>
 
 <script type="text/jsx" id="app-jsx">
 // 剪贴汪首页原型（假数据，交互真）——验证 canvas-ui 能否实现真实产品首页
@@ -56,11 +56,8 @@ const SAMPLE_NEW = [
 ];
 
 function Stripe() {
-  const cells = [];
-  for (let i = 0; i < 28; i++) {
-    cells.push(<View key={i} flex={1} height={6} background={i % 2 ? '#3a6ea5' : '#e4572e'} />);
-  }
-  return <Row gap={0}>{cells}</Row>;
+  // v1.4.0 渐变背景：一节点搞定航空信条纹（以前要 28 个小 View 拼）
+  return <View height={6} background="repeating-linear-gradient(to right, #e4572e 0 14px, #3a6ea5 14px 28px)" />;
 }
 
 function Chip(props) {
@@ -86,7 +83,7 @@ function LetterCard(props) {
           <Column flex={1} gap={6}>
             {item.kind === 'image'
               ? <Image src={ASSETS + 'spot-parcel.webp'} height={130} radius={12} fit="cover" />
-              : <Text wrap size={15} lineHeight={22} mono={item.kind === 'code'}>{item.text}</Text>}
+              : <Text wrap selectable size={15} lineHeight={22} mono={item.kind === 'code'}>{item.text}</Text>}
             <Row gap={6} align="center">
               <Chip>{item.from}</Chip>
               <Text size={11} color="faint">{item.time}</Text>
@@ -111,7 +108,6 @@ function LetterCard(props) {
 function App() {
   const app = useApp();
   const status = useSignal('idle');
-  const page = useSignal('home');
   const items = useSignal([
     { id: 1, kind: 'text', from: 'Windows 电脑', time: '10:42', text: '下午把 canvas-ui 的 ScrollView 示例发给同事看看，顺便问问他们对自绘 UI 的看法。' },
     { id: 2, kind: 'image', from: '三星手机', time: '10:31', text: '[图片]' },
@@ -127,11 +123,31 @@ function App() {
   const toastO = useAnimatedValue(0);
   const sheetItem = useSignal(null);
   const sheetY = useAnimatedValue(60);
-  const clock = useSignal(0);
   let toastTimer = 0;
-
-  // 连续动画靠 useFrame 推进一个时钟 signal，姿势参数在渲染时算
-  useFrame((dt, now) => { clock.set(now); });
+  // v1.4.0 绘制绑定：动画值直接绑 offset/opacity/scale，useFrame 写值
+  // 只重绘、不整树重展开+布局（旧写法是时钟 signal 每帧整树重排）
+  const dogY = useAnimatedValue(0);
+  const dogX = useAnimatedValue(0);
+  const zzzY = useAnimatedValue(0);
+  const zzzO = useAnimatedValue(0);
+  const shadowS = useAnimatedValue(1);
+  const shadowO = useAnimatedValue(0.16);
+  useFrame((dt, now) => {
+    const t = now / 1000;
+    const st = status.peek();
+    let lift = 0, runX = 0;
+    if (st === 'celebrate') lift = Math.abs(Math.sin(t * 7)) * 26;
+    else if (st === 'syncing') { lift = Math.abs(Math.sin(t * 11)) * 9; runX = Math.sin(t * 3.2) * 16; }
+    else if (st === 'idle') lift = Math.sin(t * 1.6) * 2.5;
+    else lift = Math.sin(t * 2.4) * 1.5;
+    dogY.set(-lift);
+    dogX.set(runX);
+    shadowS.set(1 - lift * 0.016);
+    shadowO.set(0.16 - lift * 0.003);
+    const zc = (t % 2.6) / 2.6;
+    zzzY.set(-6 - zc * 20);
+    zzzO.set(st === 'idle' ? 1 - zc : 0);
+  });
 
   function showToast(text) {
     toast.set(text);
@@ -189,22 +205,14 @@ function App() {
   function toIdle() { status.set('idle'); }
   globalThis.__clippup = { arrive, sync, failSync, toIdle };
 
-  const t = clock.get() / 1000;
   const st = status.get();
-  // 小狗姿势动画：跳跃高度 lift（px），阴影随之缩小变淡
-  let lift = 0, runX = 0;
-  if (st === 'celebrate') lift = Math.abs(Math.sin(t * 7)) * 26;
-  else if (st === 'syncing') { lift = Math.abs(Math.sin(t * 11)) * 9; runX = Math.sin(t * 3.2) * 16; }
-  else if (st === 'idle') lift = Math.sin(t * 1.6) * 2.5;
-  else lift = Math.sin(t * 2.4) * 1.5;
-  const shadowW = 92 - lift * 1.5;
-  const zzzCycle = (t % 2.6) / 2.6;
 
-  if (page.get() === 'settings') {
+  function SettingsPage(props) {
     return (
-      <Column padding={20} gap={14}>
+      <Column padding={20} gap={14} background="bg">
         <Row align="center" gap={10}>
-          <Button variant="ghost" height={36} padX={14} onClick={() => page.set('home')}>‹ 返回</Button>
+          <Button variant="ghost" height={36} padX={14}
+                  onClick={() => props.navigation.pop()}>‹ 返回</Button>
           <Text size={20} weight={700}>设置</Text>
         </Row>
         <Column background="card" radius={16} border padding={16} gap={12}>
@@ -231,16 +239,17 @@ function App() {
           </Row>
         </Column>
         <Text size={12} color="faint" wrap lineHeight={19}>
-          这一页是条件渲染硬切的：库没有导航栈、没有页面转场动画，
-          返回手势/系统返回键也无从接起——原型里只能这样。
+          这一页是 Navigator push 进来的：滑入转场、左边缘右滑返回、
+          首页滚动位置和状态保活，pop 回去还在。
         </Text>
       </Column>
     );
   }
 
+  function HomePage(props) {
   const sheet = sheetItem.get();
   return (
-    <Column padding={16} gap={12}>
+    <Column padding={16} gap={12} background="bg">
       <Row align="center" gap={10}>
         <Paw size={34} />
         <Column gap={1}>
@@ -248,20 +257,18 @@ function App() {
           <Text size={11} color="sub">小狗邮差 · 四台设备</Text>
         </Column>
         <Spacer flex={1} />
-        <Button variant="ghost" height={36} padX={14} onClick={() => page.set('settings')}>⚙ 设置</Button>
+        <Button variant="ghost" height={36} padX={14} onClick={() => props.navigation.push('settings')}>⚙ 设置</Button>
       </Row>
 
       <Row background={st === 'error' ? '#fde8e0' : 'card'} radius={18} border shadow
            padding={14} gap={12} align="center">
         <Column width={150} height={118} align="center" justify="end" gap={0}>
-          {st === 'idle'
-            ? <Text size={15} weight={700} color="sub" offsetX={44}
-                    offsetY={-6 - zzzCycle * 20} opacity={1 - zzzCycle}>Z z z</Text>
-            : <Text size={15} opacity={0}> </Text>}
+          <Text size={15} weight={700} color="sub" offsetX={44}
+                offsetY={zzzY} opacity={zzzO}>Z z z</Text>
           <Image src={POSES[st]} width={140} height={86} fit="contain"
-                 offsetX={runX} offsetY={-lift} />
-          <View width={shadowW} height={10} radius={999} background="#000000"
-                opacity={0.16 - lift * 0.003} />
+                 offsetX={dogX} offsetY={dogY} />
+          <View width={92} height={10} radius={999} background="#000000"
+                scaleX={shadowS} opacity={shadowO} />
         </Column>
         <Column flex={1} gap={6}>
           <Text size={17} weight={700}>{STATUS_TEXT[st][0]}</Text>
@@ -276,15 +283,17 @@ function App() {
         </Column>
       </Row>
 
-      <ScrollView flex={1} gap={12} paddingBottom={4}>
-        {items.get().map(item => (
-          <LetterCard key={item.id} item={item} copiedId={copiedId.get()}
-                      onTap={onTap} onLongPress={openSheet} />
-        ))}
-        <Text size={11} color="faint" align="center">
-          — 邮箱到底了 · 历史保留 30 天 / 100 条 —
-        </Text>
-      </ScrollView>
+      <ScrollList flex={1} items={items.get()} estimatedRowHeight={150}
+                  border={false} divider={false}
+                  renderItem={(item) => (
+                    <View key={item.id} paddingBottom={12}>
+                      <LetterCard item={item} copiedId={copiedId.get()}
+                                  onTap={onTap} onLongPress={openSheet} />
+                    </View>
+                  )} />
+      <Text size={11} color="faint" align="center">
+        — 邮箱到底了 · 历史保留 30 天 / 100 条 · 文字可拖选复制局部 —
+      </Text>
 
       {sheet
         ? <View position="fixed" left={0} right={0} top={0} bottom={0} zIndex={10}
@@ -294,7 +303,7 @@ function App() {
       {sheet
         ? <Column position="fixed" left={16} right={16} bottom={16} zIndex={11}
                   background="card" radius={18} border shadow padding={16} gap={10}
-                  offsetY={sheetY.get()}>
+                  offsetY={sheetY}>
             <Text weight={700}>这封信</Text>
             <Text size={13} color="sub" wrap lineHeight={19}>
               {sheet.kind === 'image' ? '[图片条目]' : sheet.text}
@@ -318,12 +327,18 @@ function App() {
         ? <Row position="fixed" left={0} right={0} bottom={28} zIndex={20}
                justify="center">
             <View background="#3a2a1e" radius={999} paddingX={18} paddingY={10}
-                  offsetY={toastY.get()} opacity={toastO.get()}>
+                  offsetY={toastY} opacity={toastO}>
               <Text size={13} color="#fff4e6">{toast.get()}</Text>
             </View>
           </Row>
         : null}
     </Column>
+  );
+  }
+
+  return (
+    <Navigator initial="home" transition="slide" duration={300}
+               screens={{ home: HomePage, settings: SettingsPage }} />
   );
 }
 

@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>导航 + 选字 + 变高列表 · canvas-ui 示例</title>
+<style>
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:#f7f1e8; display:flex; flex-direction:column; align-items:center; padding:24px; }
+  h1 { font-size:18px; color:#4a3728; }
+  p { color:#8a7460; font-size:14px; max-width:560px; line-height:1.7; }
+  canvas { width:min(420px,94vw); height:min(720px,84vh); border-radius:24px;
+            box-shadow:0 12px 40px rgba(90,60,30,.18); background:#fffaf2; }
+</style>
+</head>
+<body>
+<h1>导航 + 选字 + 变高列表（v1.4.0）</h1>
+<p>首页是 1000 条变高行虚拟列表（只画可见行）；卡片文字可拖拽选中、Ctrl/Cmd+C 复制；
+点卡片 push 详情页（滑入转场），左边缘右滑或点返回 pop。地址栏 hash 会同步，浏览器返回键也能退。</p>
+<canvas id="app"></canvas>
+
+<script type="text/jsx" id="app-jsx">
+const ITEMS = Array.from({ length: 1000 }, (_, i) => ({
+  id: i,
+  text: '第 ' + i + ' 条：' + '变高行内容长短不一，实测修正估算高度，滚动不跳。'.repeat((i % 4) + 1),
+}));
+
+function Home(props) {
+  return (
+    <Column padding={16} gap={12} background="bg">
+      <Text size={20} weight={700}>1000 条变高列表</Text>
+      <Text size={12} color="sub">拖选卡片文字试试，点卡片进详情</Text>
+      <ScrollList flex={1} items={ITEMS} estimatedRowHeight={84}
+                  border={false} divider={false}
+                  renderItem={(item) => (
+                    <View key={item.id} paddingBottom={10}>
+                      <Column background="card" radius={14} border padding={14} gap={6}
+                              onClick={() => props.navigation.push('detail', { id: item.id, text: item.text })}>
+                        <Text selectable wrap size={14} lineHeight={21}>{item.text}</Text>
+                        <Text size={11} color="faint">#{item.id} · 点按进详情</Text>
+                      </Column>
+                    </View>
+                  )} />
+    </Column>
+  );
+}
+
+function Detail(props) {
+  const nav = useNavigation();
+  return (
+    <Column padding={20} gap={14} background="bg">
+      <Row align="center" gap={10}>
+        <Button variant="ghost" height={36} padX={14} onClick={() => nav.pop()}>‹ 返回</Button>
+        <Text size={18} weight={700}>详情 #{props.route.params.id}</Text>
+      </Row>
+      <Column background="card" radius={16} border padding={16} gap={10}>
+        <Text selectable wrap lineHeight={23}>{props.route.params.text}</Text>
+        <Text size={12} color="sub">这段文字同样可选中复制。返回后列表滚动位置保活。</Text>
+      </Column>
+      <Button disabled>禁用按钮（disabled）</Button>
+    </Column>
+  );
+}
+
+function App() {
+  return <Navigator initial="home" transition="slide" duration={300} hash
+                    screens={{ home: Home, detail: Detail }} />;
+}
+</script>
+
+<script type="module">
+import * as UI from '../canvas-ui.js';
+const src = document.getElementById('app-jsx').textContent;
+const names = Object.keys(UI).filter((n) => n !== 'default');
+const App = new Function(...names, UI.transformJSX(src) + '; return App;')(
+  ...names.map((n) => UI[n]));
+UI.createApp(document.querySelector('#app'), App);
+</script>
+</body>
+</html>
