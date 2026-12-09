@@ -804,12 +804,17 @@ function parseGradient(value) {
   if (parts.length < 2) return { error: '至少要两个色标' };
   const stops = [];
   for (const part of parts) {
-    const sm = /^(.+?)(?:\s+(-?[\d.]+)(%|px))?(?:\s+(-?[\d.]+)(%|px))?$/.exec(part);
+    const sm = /^(.+?)(?:\s+(-?[\d.]+)(%|px)?)?(?:\s+(-?[\d.]+)(%|px)?)?$/.exec(part);
     if (!sm) return { error: '色标「' + part + '」看不懂' };
     const color = sm[1].trim();
     const pos = [];
-    if (sm[2] !== undefined) pos.push({ v: parseFloat(sm[2]), unit: sm[3] });
-    if (sm[4] !== undefined) pos.push({ v: parseFloat(sm[4]), unit: sm[5] });
+    for (const [v, unit] of [[sm[2], sm[3]], [sm[4], sm[5]]]) {
+      if (v === undefined) continue;
+      if (unit === undefined && parseFloat(v) !== 0) {
+        return { error: '色标位置「' + v + '」缺单位（只有 0 可以不写单位，其余请写 % 或 px）' };
+      }
+      pos.push({ v: parseFloat(v), unit: unit || 'px' });
+    }
     if (!pos.length) pos.push(null);
     for (const pp of pos) stops.push({ color, pos: pp });
   }

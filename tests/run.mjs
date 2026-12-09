@@ -1116,6 +1116,15 @@ throws(() => mount(() => h(View, { offsetY: signal('x') })), /AnimatedValue/, '�
   app.destroy();
 }
 throws(() => mount(() => h(View, { background: 'linear-gradient(red)' })), /渐变/, '渐变色标不足报错');
+{
+  // 无单位 0 色标（CSS 合法写法）不能被并入颜色名
+  const app = mount(() => h(View, { height: 6,
+    background: 'repeating-linear-gradient(to right, #e4572e 0 14px, #3a6ea5 14px 28px)' }));
+  ok(app.root, '渐变无单位 0 色标挂载');
+  app.destroy();
+}
+throws(() => mount(() => h(View, { background: 'linear-gradient(to right, red 10, blue 20px)' })),
+  /缺单位/, '渐变非零位置缺单位报错');
 throws(() => mount(() => h(View, { cursor: 'hand' })), /pointer/, 'cursor 拼错报错列合法值');
 throws(() => mount(() => h(View, { scale: 2, scaleX: 1 })), /冲突/, 'scale 与 scaleX 冲突报错');
 {
