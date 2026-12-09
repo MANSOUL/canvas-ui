@@ -76,7 +76,7 @@ export default {
 
 - **padding / gap**：padding 数字，或数组简写 `[全部]` / `[上下, 左右]` / `[上, 左右, 下]` / `[上, 右, 下, 左]`，或 `{top, right, bottom, left}`；也有 `paddingX / paddingY / paddingTop` 等变体（单边优先级最高）。不能为负。
 - **margin**：外边距，真实现——占空间但不画背景、不响应点击。写法同 padding。主轴上与 gap 叠加、相邻 margin **不折叠**（和 CSS 不同）；交叉轴 stretch 时扣掉自己的 margin。可以为负。
-- **flex / flexShrink**：`flex`（flexGrow）在主轴按比例瓜分剩余空间。`flexShrink` 是空间不足时的压缩比例（按 flexShrink × 基础尺寸压缩，下限 `minWidth / minHeight`）；**默认 0**（和 CSS 默认 1 不同），不传不压缩。
+- **flex / flexShrink**：`flex`（flexGrow）在主轴按比例瓜分剩余空间；flex 子节点按分到的份额测量，所以 Row 里 flex 列的 wrap 长文本会正确换行、不会挤走固定宽的兄弟（v1.2.1，剪贴汪原型实测修复）。`flexShrink` 是空间不足时的压缩比例（按 flexShrink × 基础尺寸压缩，下限 `minWidth / minHeight`）；**默认 0**（和 CSS 默认 1 不同），不传不压缩。
 - **align / justify**：align 是交叉轴对齐 `start | center | end | stretch`（默认 stretch，所以 Column 里的按钮默认拉满宽度）；justify 是主轴分布 `start | center | end | space-between | space-around | space-evenly`。也接受 CSS 习惯的 `flex-start / flex-end`。
 - **width / height**：固定尺寸（数字，CSS 像素），是含 padding 的**外框总宽/总高**（border-box）。不传按内容测量：Column 里默认 stretch 占满父宽，Row 里默认内容宽、`flex={1}` 占剩余。根节点强制撑满 canvas，width/height 不生效。
 - **background / color**：颜色值，或主题 token：`bg / card / ink / sub / faint / accent / accent2 / accentInk / line / chip / rowHover / track / doneInk`，用 token 的颜色随深色主题过渡。
@@ -180,7 +180,7 @@ function Puppy() {
 ## 测试
 
 ```bash
-npm test   # node tests/run.mjs，canvas/document 桩环境，143 项断言
+npm test   # node tests/run.mjs，canvas/document 桩环境，147 项断言
 ```
 
 ## License

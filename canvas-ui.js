@@ -1,5 +1,5 @@
 /* ================================================================
- * canvas-ui.js  v1.2.0
+ * canvas-ui.js  v1.2.1
  * 一个把整个应用界面画在 <canvas> 上的小 UI 库，零依赖、单文件。
  *
  * 用法（ES module + JSX，配合 esbuild/vite 的 automatic runtime）：
@@ -36,7 +36,7 @@
 const CanvasUI = (() => {
 'use strict';
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -1156,6 +1156,48 @@ function ellipsize(app, text, p, maxW) {
   return text.slice(0, lo) + '…';
 }
 
+/* 容器子节点测量（两遍）：先量非 flex 子节点，再把剩余主轴空间
+ * 按 flexGrow 比例分给 flex 子节点并以此为可用尺寸测量——否则
+ * Row 里 flex={1} 的列会被按无限宽测量，里面的 wrap 长文本不换行、
+ * 自然宽巨大，把兄弟节点挤出容器（剪贴汪原型实测撞到）。
+ * flex 子节点的 baseMain 取分到的份额（近似 CSS flex-basis:0 的效果
+ * 在有固定兄弟时的表现）；份额为负时钳到 0。 */
+function measureKids(app, node, innerW, innerH, isRow, gap) {
+  const kids = node.children;
+  const sizes = new Array(kids.length);
+  const margins = kids.map(c => margin4(c.props));
+  const growOf = c => c.props.flexGrow || 0;
+  const totalGrow = kids.reduce((sum, c) => sum + growOf(c), 0);
+  let usedMain = gap * Math.max(0, kids.length - 1);
+  kids.forEach((child, idx) => {
+    if (growOf(child) > 0 && totalGrow > 0) return;
+    const m = margins[idx];
+    sizes[idx] = measure(app, child,
+      isRow ? Infinity : (isFinite(innerW) ? Math.max(0, innerW - m.l - m.r) : Infinity),
+      isRow ? (isFinite(innerH) ? Math.max(0, innerH - m.t - m.b) : Infinity) : Infinity);
+    usedMain += isRow ? sizes[idx].w + m.l + m.r : sizes[idx].h + m.t + m.b;
+  });
+  if (totalGrow > 0) {
+    const innerMain = isRow ? innerW : innerH;
+    kids.forEach((child, idx) => {
+      if (growOf(child) <= 0) return;
+      const m = margins[idx];
+      const share = isFinite(innerMain)
+        ? Math.max(0, (innerMain - usedMain) * (growOf(child) / totalGrow)
+            - (isRow ? m.l + m.r : m.t + m.b))
+        : Infinity;
+      sizes[idx] = measure(app, child,
+        isRow ? share : (isFinite(innerW) ? Math.max(0, innerW - m.l - m.r) : Infinity),
+        isRow ? (isFinite(innerH) ? Math.max(0, innerH - m.t - m.b) : Infinity) : share);
+      /* 主轴尺寸以份额为准（内容更窄也不回吐给兄弟，和 flex 语义一致） */
+      if (isFinite(share)) {
+        sizes[idx] = isRow ? { w: share, h: sizes[idx].h }
+                           : { w: sizes[idx].w, h: share };
+      }
+    });
+  }
+  return sizes;
+}
 function measure(app, node, availW, availH) {
   const key = availW + '|' + availH;
   if (node._cache.has(key)) return node._cache.get(key);
@@ -1195,14 +1237,13 @@ function measure(app, node, availW, availH) {
       const innerW = isFinite(availW) ? Math.max(0, availW - pad.l - pad.r) : Infinity;
       const innerH = isFinite(availH) ? Math.max(0, availH - pad.t - pad.b) : Infinity;
       let main = 0, cross = 0;
-      for (const child of node.children) {
+      const kidSizes = measureKids(app, node, innerW, innerH, isRow, gap);
+      node.children.forEach((child, idx) => {
         const m = margin4(child.props);
-        const cs = measure(app, child,
-          isRow ? Infinity : (isFinite(innerW) ? Math.max(0, innerW - m.l - m.r) : Infinity),
-          isRow ? (isFinite(innerH) ? Math.max(0, innerH - m.t - m.b) : Infinity) : Infinity);
+        const cs = kidSizes[idx];
         main += isRow ? cs.w + m.l + m.r : cs.h + m.t + m.b;
         cross = Math.max(cross, isRow ? cs.h + m.t + m.b : cs.w + m.l + m.r);
-      }
+      });
       if (node.children.length > 1) main += gap * (node.children.length - 1);
       size = isRow
         ? { w: main + pad.l + pad.r, h: cross + pad.t + pad.b }
@@ -1313,11 +1354,10 @@ function layoutFlex(app, node, x, y, w, h) {
   const innerW = Math.max(0, w - pad.l - pad.r), innerH = Math.max(0, h - pad.t - pad.b);
   const innerMain = isRow ? innerW : innerH;
   const innerCross = isRow ? innerH : innerW;
-  const kids = node.children.map(child => {
+  const kidSizes = measureKids(app, node, innerW, innerH, isRow, gap);
+  const kids = node.children.map((child, idx) => {
     const m = margin4(child.props);
-    const nat = measure(app, child,
-      isRow ? Infinity : Math.max(0, innerW - m.l - m.r),
-      isRow ? Math.max(0, innerH - m.t - m.b) : Infinity);
+    const nat = kidSizes[idx];
     return {
       child, m, nat,
       grow: child.props.flexGrow || 0,

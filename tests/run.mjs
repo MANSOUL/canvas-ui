@@ -100,7 +100,7 @@ function throws(fn, pattern, name) {
 }
 
 /* ---------- 版本与导出 ---------- */
-eq(VERSION, '1.2.0', '版本号');
+eq(VERSION, '1.2.1', '版本号');
 for (const n of ['createApp','render','signal','computed','effect','useSignal',
   'jsx','jsxs','h','Column','Row','View','Text','Button','Input',
   'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX',
@@ -577,6 +577,23 @@ throws(() => mount(() => h(Column, null, h(Input, { label: {} }))),
 throws(() => mount(() => h(Column, null, h(View, { offsetZ: 5 }))),
   /offset/, '未知 offsetZ 报错并建议');
 
+
+
+/* ---------- v1.2.1 flex 子节点按剩余空间测量 ---------- */
+{
+  const long = '这是一条比较长的剪贴内容，用来验证变高卡片：历史条目长短不一，长的能有好几行，信件卡片要能自己撑高。';
+  const app = mount(() => h(Column, { padding: 16 },
+    h(Row, { gap: 10, align: 'start' },
+      h(Column, { flex: 1, gap: 6 }, h(Text, { wrap: true, size: 15, lineHeight: 22 }, long)),
+      h(Column, { width: 44 }, h(View, { width: 40, height: 48, background: 'chip' })))));
+  const texts = findAll(app.root, 'Text');
+  const stamp = findAll(app.root, 'View')[0];
+  ok(texts[0]._lines.length > 1, 'flex 列长文本换行（行数 ' + texts[0]._lines.length + '）');
+  ok(texts[0].rect.x + texts[0].rect.w <= stamp.rect.x + 1, '文本不溢出到邮票列');
+  ok(stamp.rect.x + stamp.rect.w <= 400 - 16 + 1, '邮票列不被挤出容器');
+  ok(texts[0].rect.h >= 44, '变高卡片高度随行数撑高');
+  app.destroy();
+}
 
 console.log(`\n${pass} 通过，${fail} 失败`);
 process.exit(fail ? 1 : 0);
