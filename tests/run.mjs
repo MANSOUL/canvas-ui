@@ -349,6 +349,7 @@ throws(() => mount(() => h(Switch, { checked: 'false' })), /checked/, 'checked="
   fire(app, 'wheel', { x: 200, y: 100, deltaY: 120 });
   const sv = findAll(app.root, 'ScrollView')[0];
   eq(sv.state.scrollY, 120, '滚轮滚动 ScrollView');
+  eq(findAll(app.root, 'Button')[0].rect.y, -120, '滚轮后子节点 rect 真的移动（不只是状态）');
   eq(seen[seen.length - 1], 120, 'onScroll 收到新位置');
   fire(app, 'pointerdown', { x: 200, y: 25 });
   fire(app, 'pointermove', { x: 200, y: -75 });
@@ -385,7 +386,7 @@ throws(() => mount(() => h(Switch, { checked: 'false' })), /checked/, 'checked="
   eq(inner.state.scrollY, 400, '嵌套滚轮内层先到边界');
   eq(outer.state.scrollY, 100, '剩余 delta 传给外层');
   // 反向：内层先回，剩余传外层
-  fire(app, 'wheel', { x: 200, y: 150, deltaY: -450 }); // 内层此时屏幕 y=100..200
+  fire(app, 'wheel', { x: 200, y: 50, deltaY: -450 }); // 外层已滚 100，内层此时屏幕 y=0..100
   eq(inner.state.scrollY, 0, '反向滚轮内层先回顶');
   eq(outer.state.scrollY, 50, '反向剩余传外层');
   app.destroy();

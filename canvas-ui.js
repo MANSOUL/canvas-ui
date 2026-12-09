@@ -1165,7 +1165,9 @@ function setScroll(app, node, v) {
   const prev = scrollYOf(node);
   if (node.props.scrollTop === undefined) node.state.scrollY = clamped;
   if (clamped !== prev && typeof node.props.onScroll === 'function') node.props.onScroll(clamped);
-  app.repaint();
+  /* ScrollList 的行在绘制时按 scrollY 现算，repaint 就够；ScrollView 的
+   * 子节点 rect 在布局时已含滚动偏移，必须 relayout 内容才会真的动。 */
+  if (node.type === 'ScrollView') app.relayout(); else app.repaint();
   return clamped;
 }
 

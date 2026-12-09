@@ -151,7 +151,7 @@ function App() {
 ## 测试
 
 ```bash
-npm test   # node tests/run.mjs，canvas/document 桩环境，110 项断言
+npm test   # node tests/run.mjs，canvas/document 桩环境，111 项断言
 ```
 
 ## License
