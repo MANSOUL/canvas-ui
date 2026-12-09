@@ -1,5 +1,5 @@
 /* ================================================================
- * canvas-ui.js  v1.0.2
+ * canvas-ui.js  v1.1.0
  * 一个把整个应用界面画在 <canvas> 上的小 UI 库，零依赖、单文件。
  *
  * 用法（ES module + JSX，配合 esbuild/vite 的 automatic runtime）：
@@ -23,13 +23,17 @@
  * 未知/拼错的 prop、负数尺寸、枚举拼错、checked="false" 这类布尔字符串
  * 也都会当场抛中文错误，不静默忽略。margin 与 flexShrink 是真实现的。
  *
+ * 滚动两种：ScrollList 是等高行虚拟列表（只画可见行）；
+ * ScrollView 是通用纵向滚动容器，任意子节点按 Column 语义排版、
+ * 内容超高时可滚（子节点全量布局/绘制，不做虚拟化）。
+ *
  * 已知代价（和 Flutter Web 同类）：文字不能选中复制、没有无障碍
  * 语义树、SEO 不友好；文本输入靠一个隐藏的 <input> 承接 IME。
  * ================================================================ */
 const CanvasUI = (() => {
 'use strict';
 
-const VERSION = '1.0.2';
+const VERSION = '1.1.0';
 const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -115,10 +119,11 @@ const Input = builtin('Input');
 const Switch = builtin('Switch');
 const Slider = builtin('Slider');
 const ScrollList = builtin('ScrollList');
+const ScrollView = builtin('ScrollView');
 const Image = builtin('Image');
 const Spacer = builtin('Spacer');
 const Paw = builtin('Paw');
-const BUILTINS = { Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, Image, Spacer, Paw };
+const BUILTINS = { Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw };
 const LOWERCASE_ALIASES = {};
 Object.keys(BUILTINS).forEach(k => { LOWERCASE_ALIASES[k.toLowerCase()] = k; });
 
@@ -419,7 +424,13 @@ const COMPONENT_PROPS = {
   Switch: [...COMMON_PROPS, 'checked', 'onChange'],
   Slider: [...COMMON_PROPS, 'min', 'max', 'value', 'step', 'round', 'onChange'],
   ScrollList: [...COMMON_PROPS, 'items', 'renderItem', 'rowHeight', 'resetScroll',
-    'background', 'bg', 'radius', 'border', 'borderWidth', 'divider'],
+    'background', 'bg', 'radius', 'border', 'borderWidth', 'divider', 'scrollbar',
+    'scrollTop', 'onScroll'],
+  /* ScrollView：通用纵向滚动容器。子节点按 Column 语义排（padding/gap/align/
+   * justify 都可用，justify 只在内容比容器矮时有空余可分配）；scrollTop 受控、
+   * onScroll 回调、resetScroll 变化时回顶、scrollbar={false} 隐藏滚动条。 */
+  ScrollView: [...COMMON_PROPS, ...CONTAINER_PROPS, 'scrollTop', 'onScroll',
+    'resetScroll', 'scrollbar'],
   Image: [...COMMON_PROPS, 'src', 'fit', 'radius', 'background', 'bg'],
   Spacer: [...COMMON_PROPS],
   Paw: [...COMMON_PROPS, 'size'],
@@ -428,7 +439,7 @@ const COMPONENT_PROPS = {
 const NUMERIC_PROPS = new Set([
   'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'gap', 'flex', 'flexGrow', 'flexShrink', 'size', 'lineHeight', 'radius',
-  'borderWidth', 'padX', 'rowHeight', 'opacity', 'min', 'max', 'step', 'shake',
+  'borderWidth', 'padX', 'rowHeight', 'opacity', 'min', 'max', 'step', 'shake', 'scrollTop',
   ...PADDING_PROPS.slice(1), ...MARGIN_PROPS.slice(1)
 ]);
 /* 不许负数的数值 prop（margin 全家、Slider 的 min/max/value、shake、opacity 不在此列） */
@@ -439,13 +450,13 @@ const NON_NEGATIVE_PROPS = new Set([
 ]);
 /* 必须大于 0 的数值 prop */
 const POSITIVE_PROPS = new Set(['size', 'lineHeight', 'rowHeight', 'step']);
-const BOOLEAN_PROPS = new Set(['checked', 'wrap', 'mono', 'strike', 'shadow', 'divider', 'round']);
+const BOOLEAN_PROPS = new Set(['checked', 'wrap', 'mono', 'strike', 'shadow', 'divider', 'round', 'scrollbar']);
 const HANDLER_PROPS = new Set(['onClick', 'onPointerDown', 'onChange', 'onInput',
-  'onSubmit', 'onEnter', 'renderItem']);
+  'onSubmit', 'onEnter', 'renderItem', 'onScroll']);
 const COLOR_PROPS = new Set(['background', 'bg', 'color']);
 const NUMERIC_EXAMPLES = { opacity: '0.5', flex: '1', flexGrow: '1', flexShrink: '1',
   size: '16', weight: '700', lineHeight: '24', radius: '12', gap: '12',
-  min: '0', max: '100', step: '1', value: '50', rowHeight: '52', padX: '20', shake: '1' };
+  min: '0', max: '100', step: '1', value: '50', rowHeight: '52', padX: '20', shake: '1', scrollTop: '0' };
 function describeValue(v) {
   if (typeof v === 'string') return JSON.stringify(v);
   if (v !== null && typeof v === 'object') return Array.isArray(v) ? '一个数组' : '一个对象';
@@ -493,12 +504,21 @@ const PROP_HINTS = {
   onTouchEnd: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
   onKeyDown: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
   onFocus: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
-  onBlur: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。'
+  onBlur: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  horizontal: '横向滚动暂不支持：ScrollView / ScrollList 都只做纵向滚动。横向内容请用 Row 排版，或把内容拆小。',
+  overflow: '没有 overflow prop：想让超高内容可滚请用 <ScrollView> 包住（纵向滚动），等高长列表用 <ScrollList>。',
+  overflowY: '没有 overflowY prop：想让超高内容可滚请用 <ScrollView> 包住（纵向滚动），等高长列表用 <ScrollList>。',
+  overflowX: '没有 overflowX prop，横向滚动暂不支持；纵向滚动用 <ScrollView> / <ScrollList>。',
+  scrollLeft: '没有 scrollLeft，横向滚动暂不支持；纵向位置用 ScrollView 的 scrollTop。',
+  onScrollEnd: '没有 onScrollEnd；滚动位置变化用 onScroll(scrollTop) 监听。'
 };
 function unknownPropError(component, name, fromStyle) {
   let msg = '未知 prop：<' + component + '>' + (fromStyle ? ' 的 style 里有 ' : ' 的 ')
     + name + '，这个 prop 不存在，传了也不会生效，所以直接报错。';
-  if (name === 'wrap' && ['Column', 'Row', 'View'].includes(component)) {
+  if (component === 'ScrollView' && (name === 'direction' || name === 'flexDirection')) {
+    msg += 'ScrollView 只做纵向滚动、子节点纵向排，没有 direction；'
+      + '想在某一行横向排请在里面嵌 <Row>，横向滚动暂不支持。';
+  } else if (name === 'wrap' && ['Column', 'Row', 'View', 'ScrollView'].includes(component)) {
     msg += PROP_HINTS.flexWrap;
   } else if (name === 'padding' && (component === 'Button' || component === 'Input')) {
     msg += component + ' 的横向内边距用 padX，纵向尺寸用 height。';
@@ -909,6 +929,19 @@ function expand(app, vnode, path) {
         }
       }
     }
+  } else if (name === 'ScrollView') {
+    children = expandChildren(app, vnode.children, path);
+    for (const child of children) {
+      for (const k of ['flex', 'flexGrow', 'flexShrink']) {
+        if (child.props[k] !== undefined && child.props[k] > 0) {
+          throw new Error('prop 不生效：<ScrollView> 的内容高度按子节点固有高度算'
+            + '（内容可以比容器高，这正是滚动的意义），直接子节点上的 ' + k
+            + ' 没有「剩余空间」可瓜分/压缩，所以直接报错。'
+            + '想占固定高度请写 height；想撑开间距请用固定高度的 <Spacer height={n} />；'
+            + 'flex 用在更深层、高度确定的容器里（如固定 height 的 View 内的 Row）不受影响。');
+        }
+      }
+    }
   } else if (NO_CHILDREN_HINTS[name]) {
     if (hasMeaningfulChildren(vnode.children)) {
       throw new Error('子节点传错了：<' + name + '> 不接受子节点，传了也不会显示。'
@@ -919,8 +952,8 @@ function expand(app, vnode, path) {
   }
   const node = makeNode(app, name, props, children, path, vnode.key);
   if (name === 'Switch') app._switches.push(node);
-  if (name === 'ScrollList') {
-    app._lists.push(node);
+  if (name === 'ScrollList' || name === 'ScrollView') {
+    app._scrollables.push(node);
     if (props.resetScroll !== undefined) {
       if (node.state.lastResetScroll !== undefined && node.state.lastResetScroll !== props.resetScroll) {
         node.state.scrollY = 0;
@@ -1055,7 +1088,11 @@ function measure(app, node, availW, availH) {
     case 'Paw': size = { w: p.size || 44, h: p.size || 44 }; break;
     case 'Spacer': size = { w: p.w || 0, h: p.h || 0 }; break;
     case 'Image': size = { w: p.w ?? 120, h: p.h ?? 90 }; break;
-    case 'ScrollList':
+    case 'ScrollList': case 'ScrollView':
+      /* 滚动容器自身尺寸：宽默认占满可用宽，高默认占满可用高（可用高无限时
+       * 240）。所以嵌在 ScrollView 里的 ScrollList/ScrollView 不写 height
+       * 就是 240 高；想让它占满外层请给外层定高后用 flex={1}（它在
+       * Column 里时）或直接写 height。内容高度不影响容器自身尺寸。 */
       size = { w: isFinite(availW) ? Math.max(0, availW) : 300,
                h: p.h ?? (isFinite(availH) ? Math.max(0, availH) : 240) };
       break;
@@ -1090,6 +1127,48 @@ function measure(app, node, availW, availH) {
   return size;
 }
 
+/* ---------------- 滚动共享层（ScrollList / ScrollView 共用） ----------------
+ * 两种滚动容器共用同一套状态与手势：state.scrollY / state.scrollVel、
+ * 滚轮、拖拽、惯性、滚动条、嵌套链式消费。区别只在内容怎么来：
+ * ScrollList 是等高行虚拟化，ScrollView 是任意子节点全量布局。
+ *
+ * 受控/非受控（与 Input value / Switch checked 同风格）：
+ * - 不传 scrollTop：非受控，位置存内部 state，onScroll 只做通知。
+ * - 传 scrollTop：受控，显示位置以 prop 为准（钳制到可滚范围）；
+ *   滚轮/拖拽/惯性不直接改显示位置，而是算出目标值调 onScroll(v)，
+ *   父组件把新值写回 scrollTop 才真的动。只传 scrollTop 不接 onScroll
+ *   等于锁死滚动（和受控 Input 不接 onInput 一样）。
+ * scrollTop 可以传负数或超过最大值，显示时钳制（和 opacity 同类：
+ * 程序算出来的位置越界是常态，钳制比报错合理）；但类型传错仍报错。
+ *
+ * 嵌套滚动：滚轮优先内层，内层到边界后剩余 delta 继续传给外层，
+ * 一层层往外；全部到边界则不拦截，页面自己滚。拖拽绑定按下时
+ * 最内层「可滚」的容器（内层内容不超高则绑外层），拖到边界不转交
+ * 外层——手势中途换目标会跳。惯性只作用于被拖的那个容器。
+ */
+function isScrollable(node) { return node.type === 'ScrollList' || node.type === 'ScrollView'; }
+function contentHeightOf(node) {
+  if (node.type === 'ScrollList') return node.children.length * (node.props.rowHeight ?? 52);
+  return node._contentH || 0; /* ScrollView 在 layout 时算好 */
+}
+function maxScrollOf(node) {
+  return Math.max(0, contentHeightOf(node) - node.rect.h);
+}
+function scrollYOf(node) {
+  const raw = node.props.scrollTop !== undefined ? node.props.scrollTop : (node.state.scrollY || 0);
+  return Math.max(0, Math.min(raw, maxScrollOf(node)));
+}
+/* 统一的「滚到 v」：钳制、写状态（非受控）、回调 onScroll。
+ * 返回实际生效的位置。布局钳制不走这里（不回调，避免渲染中触发用户代码）。 */
+function setScroll(app, node, v) {
+  const clamped = Math.max(0, Math.min(v, maxScrollOf(node)));
+  const prev = scrollYOf(node);
+  if (node.props.scrollTop === undefined) node.state.scrollY = clamped;
+  if (clamped !== prev && typeof node.props.onScroll === 'function') node.props.onScroll(clamped);
+  app.repaint();
+  return clamped;
+}
+
 function layout(app, node, x, y, w, h) {
   node.rect = { x, y, w, h };
   const p = node.props;
@@ -1097,7 +1176,42 @@ function layout(app, node, x, y, w, h) {
     node._lines = wrapLines(app, p.text ?? '', p, w);
     return;
   }
+  if (node.type === 'ScrollView') { layoutScrollView(app, node, x, y, w, h); return; }
   if (!['Column', 'Row', 'View', 'Fragment'].includes(node.type)) return;
+  layoutFlex(app, node, x, y, w, h);
+}
+
+/* ScrollView 布局：先按 Column 语义量内容总高（子节点固有高度之和
+ * + margin + gap + padding），再把子节点布局在「内容坐标系」里，
+ * 整体上移 scrollY。子节点 rect 因此是屏幕坐标（已含滚动偏移），
+ * 命中测试只要先过 ScrollView 自己的 rect（视口），滚出去的部分
+ * 自然点不到、滚进来的点得准，不需要额外偏移换算。
+ * 内容比容器矮时按容器高布局，justify 的空余分配照常生效；
+ * 内容更高时 free=0，justify 无空余可分（不报错，文档写明）。
+ * 每次布局都钳制 scrollY：resize 变高、内容变短都不会滚过头。 */
+function layoutScrollView(app, node, x, y, w, h) {
+  const p = node.props, pad = pad4(p), gap = p.gap || 0;
+  const innerW = Math.max(0, w - pad.l - pad.r);
+  let contentH = pad.t + pad.b;
+  node.children.forEach((child, idx) => {
+    const m = margin4(child.props);
+    const cs = measure(app, child, Math.max(0, innerW - m.l - m.r), Infinity);
+    contentH += cs.h + m.t + m.b + (idx > 0 ? gap : 0);
+  });
+  node._contentH = contentH;
+  if (p.scrollTop === undefined) {
+    node.state.scrollY = Math.max(0, Math.min(node.state.scrollY || 0, maxScrollOf(node)));
+  }
+  const scrollY = scrollYOf(node);
+  node._scrollY = scrollY;
+  layoutFlex(app, node, x, y - scrollY, w, Math.max(h, contentH));
+}
+
+/* Column / Row / View / Fragment / ScrollView 内容的 Flex 布局。
+ * 注意 ScrollView 调进来时 y/h 是内容坐标系，node.rect 已是视口，
+ * 这里不碰 rect。 */
+function layoutFlex(app, node, x, y, w, h) {
+  const p = node.props;
   const isRow = node.type === 'Row';
   const pad = pad4(p), gap = p.gap || 0;
   const innerX = x + pad.l, innerY = y + pad.t;
@@ -1411,6 +1525,7 @@ function paint(app, node) {
       break;
     }
     case 'ScrollList': paintList(app, node); break;
+    case 'ScrollView': paintScrollView(app, node); break;
     default: break;
   }
   if (alpha !== undefined) ctx.restore();
@@ -1440,17 +1555,20 @@ function paintList(app, node) {
   const rh = p.rowHeight ?? 52;
   const rows = node.children;
   const contentH = rows.length * rh;
-  const maxScroll = Math.max(0, contentH - r.h);
-  node.state.scrollY = Math.max(0, Math.min(node.state.scrollY || 0, maxScroll));
-  const first = Math.max(0, Math.floor(node.state.scrollY / rh));
-  const last = Math.min(rows.length - 1, Math.ceil((node.state.scrollY + r.h) / rh));
+  if (p.scrollTop === undefined) {
+    node.state.scrollY = Math.max(0, Math.min(node.state.scrollY || 0, maxScrollOf(node)));
+  }
+  const scrollY = scrollYOf(node);
+  node._scrollY = scrollY;
+  const first = Math.max(0, Math.floor(scrollY / rh));
+  const last = Math.min(rows.length - 1, Math.ceil((scrollY + r.h) / rh));
   node._visibleRows = [];
   app.stats.visibleRows = Math.max(0, last - first + 1);
   ctx.save();
   rr(ctx, r.x + 1, r.y + 1, r.w - 2, r.h - 2, Math.max(0, radius - 1)); ctx.clip();
   for (let idx = first; idx <= last; idx++) {
     const row = rows[idx];
-    const ry = r.y + idx * rh - node.state.scrollY;
+    const ry = r.y + idx * rh - scrollY;
     if (app.ui.hoverRowPath === row.path && row.props.bg === undefined && row.props.background === undefined) {
       ctx.fillStyle = C.rowHover;
       ctx.fillRect(r.x, ry, r.w, rh);
@@ -1469,15 +1587,54 @@ function paintList(app, node) {
     }
   }
   ctx.restore();
-  if (contentH > r.h) {
-    const thumbH = Math.max(36, r.h * r.h / contentH);
-    const thumbY = r.y + (r.h - thumbH) * (node.state.scrollY / maxScroll);
-    node._thumb = { x: r.x + r.w - 9, y: thumbY, w: 5, h: thumbH };
-    rr(ctx, node._thumb.x, thumbY, 5, thumbH, 2.5);
-    ctx.fillStyle = C.faint; ctx.globalAlpha = 0.65; ctx.fill(); ctx.globalAlpha = 1;
-  } else {
+  paintScrollbar(app, node);
+}
+
+/* 滚动条（两种滚动容器共用）：内容不超高或 scrollbar={false} 时不画。
+ * thumb 几何存 node._thumb，指针层用它判断拖滚动条。 */
+function paintScrollbar(app, node) {
+  const ctx = app.ctx, C = app.palette, r = node.rect;
+  const contentH = contentHeightOf(node);
+  if (node.props.scrollbar === false || contentH <= r.h || r.h <= 0) {
     node._thumb = null;
+    return;
   }
+  const thumbH = Math.max(36, r.h * r.h / contentH);
+  const thumbY = r.y + (r.h - thumbH) * (scrollYOf(node) / maxScrollOf(node));
+  node._thumb = { x: r.x + r.w - 9, y: thumbY, w: 5, h: thumbH };
+  rr(ctx, node._thumb.x, thumbY, 5, thumbH, 2.5);
+  ctx.fillStyle = C.faint; ctx.globalAlpha = 0.65; ctx.fill(); ctx.globalAlpha = 1;
+}
+
+/* ScrollView 绘制：背景/边框按视口画，子节点裁剪在视口内
+ * （圆角时按圆角裁），完全滚出视口的子节点跳过绘制。
+ * 默认无背景无边框（和 View 一样），给了 background/border/radius 才画。 */
+function paintScrollView(app, node) {
+  const ctx = app.ctx, C = app.palette, p = node.props, r = node.rect;
+  const radius = p.radius || 0;
+  if (p.bg !== undefined) {
+    if (p.shadow) { ctx.save(); ctx.shadowColor = C.shadow; ctx.shadowBlur = 18; ctx.shadowOffsetY = 6; }
+    rr(ctx, r.x, r.y, r.w, r.h, radius);
+    ctx.fillStyle = colorOf(app, p.bg, C.card);
+    ctx.fill();
+    if (p.shadow) ctx.restore();
+  }
+  ctx.save();
+  rr(ctx, r.x, r.y, r.w, r.h, radius); ctx.clip();
+  for (const child of node.children) {
+    const cr = child.rect;
+    if (cr.y + cr.h < r.y || cr.y > r.y + r.h || cr.x + cr.w < r.x || cr.x > r.x + r.w) continue;
+    paint(app, child);
+  }
+  ctx.restore();
+  if (p.border && p.borderWidth !== 0) {
+    rr(ctx, r.x + .5, r.y + .5, r.w - 1, r.h - 1, radius);
+    ctx.strokeStyle = colorOf(app, p.border === true ? 'line' : p.border, C.line);
+    ctx.lineWidth = p.borderWidth ?? 1;
+    ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+  paintScrollbar(app, node);
 }
 
 /* ---------------- 命中测试与事件冒泡 ---------------- */
@@ -1562,7 +1719,7 @@ function createApp(canvas, rootInput, options) {
     hookStore: new Map(),
     stats: { fps: 60, paints: 0, visibleRows: 0 },
     particles: [],
-    _switches: [], _lists: [],
+    _switches: [], _scrollables: [],
     _needsLayout: true, _needsPaint: true, _destroyed: false,
     _focusedNode: null, _dragging: null, _downHit: null, _downPos: null, _moved: false,
     repaint() { app._needsPaint = true; },
@@ -1639,7 +1796,7 @@ function createApp(canvas, rootInput, options) {
     rendering = true;
     try {
       app._switches = [];
-      app._lists = [];
+      app._scrollables = [];
       const vnode = typeof rootInput === 'function' ? jsx(rootInput, {}) : rootInput;
       app.root = expand(app, vnode, 'root')
         || makeNode(app, 'View', {}, [], 'root', undefined);
@@ -1725,12 +1882,15 @@ function createApp(canvas, rootInput, options) {
         animating = true;
       }
     });
-    app._lists.forEach(list => {
-      const vel = list.state.scrollVel || 0;
-      if (Math.abs(vel) > 0.02 && !(app._dragging && app._dragging.node === list)) {
-        list.state.scrollY = (list.state.scrollY || 0) + vel * dt;
-        list.state.scrollVel = vel * Math.pow(0.94, dt / 16.7);
-        animating = true;
+    app._scrollables.forEach(node => {
+      const vel = node.state.scrollVel || 0;
+      if (Math.abs(vel) > 0.02 && !(app._dragging && app._dragging.node === node)) {
+        const before = scrollYOf(node);
+        const after = setScroll(app, node, before + vel * dt);
+        node.state.scrollVel = vel * Math.pow(0.94, dt / 16.7);
+        /* 撞到边界（或受控模式父组件没写回）就停，不空转 */
+        if (after === before) node.state.scrollVel = 0;
+        else animating = true;
       }
     });
     if (app.particles.length) {
@@ -1815,7 +1975,7 @@ function createApp(canvas, rootInput, options) {
     app._downHit = hit;
     app._downPos = { x, y };
     app._moved = false;
-    app._lists.forEach(l => { l.state.scrollVel = 0; });
+    app._scrollables.forEach(l => { l.state.scrollVel = 0; });
     if (hit) {
       app.ui.pressedPath = hit.node.path;
       const inputNode = hit.path.find(nd => nd.type === 'Input');
@@ -1824,14 +1984,17 @@ function createApp(canvas, rootInput, options) {
         app._dragging = { kind: 'slider', node: hit.node };
         sliderSet(hit.node, x);
       } else {
-        const listNode = hit.path.find(nd => nd.type === 'ScrollList');
-        if (listNode) {
-          const th = listNode._thumb;
+        /* 拖拽绑定最内层「可滚」的容器：内层内容不超高时绑外层。
+         * Slider 拖拽优先（上面已处理），Input 聚焦不影响拖拽滚动。 */
+        const scrollNode = [...hit.path].reverse()
+          .find(nd => isScrollable(nd) && maxScrollOf(nd) > 0);
+        if (scrollNode) {
+          const th = scrollNode._thumb;
           if (th && x >= th.x - 8 && x <= th.x + th.w + 4 && y >= th.y && y <= th.y + th.h) {
-            app._dragging = { kind: 'thumb', node: listNode, startY: y, startScroll: listNode.state.scrollY || 0 };
+            app._dragging = { kind: 'thumb', node: scrollNode, startY: y, startScroll: scrollYOf(scrollNode) };
           } else {
-            app._dragging = { kind: 'scroll', node: listNode, startY: y,
-              startScroll: listNode.state.scrollY || 0, samples: [] };
+            app._dragging = { kind: 'scroll', node: scrollNode, startY: y,
+              startScroll: scrollYOf(scrollNode), samples: [] };
           }
         }
       }
@@ -1845,7 +2008,7 @@ function createApp(canvas, rootInput, options) {
     const drag = app._dragging;
     if (drag && drag.kind === 'slider') { sliderSet(drag.node, x); return; }
     if (drag && drag.kind === 'scroll') {
-      drag.node.state.scrollY = drag.startScroll - (y - drag.startY);
+      setScroll(app, drag.node, drag.startScroll - (y - drag.startY));
       const now = performance.now();
       drag.samples.push({ y, t: now });
       drag.samples = drag.samples.filter(s => now - s.t < 90);
@@ -1854,11 +2017,10 @@ function createApp(canvas, rootInput, options) {
     }
     if (drag && drag.kind === 'thumb') {
       const r = drag.node.rect;
-      const contentH = drag.node.children.length * (drag.node.props.rowHeight || 52);
+      const contentH = contentHeightOf(drag.node);
       const thumbH = Math.max(36, r.h * r.h / contentH);
-      drag.node.state.scrollY = drag.startScroll
-        + (y - drag.startY) * (contentH - r.h) / Math.max(1, r.h - thumbH);
-      app.repaint();
+      setScroll(app, drag.node, drag.startScroll
+        + (y - drag.startY) * (contentH - r.h) / Math.max(1, r.h - thumbH));
       return;
     }
     if (e.pointerType === 'mouse' && app.root) {
@@ -1870,7 +2032,7 @@ function createApp(canvas, rootInput, options) {
         app.ui.hoverPath = newHover;
         app.ui.hoverRowPath = newRow;
         canvas.style.cursor = !hit ? 'default'
-          : ['Button', 'Switch', 'Slider', 'ScrollList'].includes(hit.node.type) ? 'pointer'
+          : ['Button', 'Switch', 'Slider', 'ScrollList', 'ScrollView'].includes(hit.node.type) ? 'pointer'
           : hit.node.type === 'Input' ? 'text' : 'default';
         app.repaint();
       }
@@ -1913,14 +2075,25 @@ function createApp(canvas, rootInput, options) {
     const { x, y } = posOf(e);
     if (!app.root) return;
     const hit = hitTest(app.root, x, y, []);
-    const listNode = hit && hit.path.find(nd => nd.type === 'ScrollList');
-    if (listNode) {
-      e.preventDefault();
-      const delta = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
-      listNode.state.scrollY = (listNode.state.scrollY || 0) + delta;
-      listNode.state.scrollVel = 0;
-      app.repaint();
+    if (!hit) return;
+    let delta = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+    if (!delta) return;
+    /* 嵌套链式消费：内层先滚，到边界后剩余 delta 传外层；
+     * 全部到边界则不 preventDefault，让页面自己滚。 */
+    const chain = hit.path.filter(isScrollable).reverse();
+    let consumed = false;
+    for (const node of chain) {
+      if (delta === 0) break;
+      const cur = scrollYOf(node);
+      const capacity = delta > 0 ? maxScrollOf(node) - cur : cur;
+      if (capacity <= 0) continue;
+      const use = Math.sign(delta) * Math.min(Math.abs(delta), capacity);
+      node.state.scrollVel = 0;
+      setScroll(app, node, cur + use);
+      delta -= use;
+      consumed = true;
     }
+    if (consumed) e.preventDefault();
   }
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
@@ -1977,7 +2150,7 @@ function render(rootInput, canvas, options) {
 return {
   VERSION, signal, computed, effect, useSignal, useApp,
   jsx, jsxs, h, createElement, Fragment,
-  Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, Image, Spacer, Paw,
+  Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw,
   createApp, render, transformJSX
 };
 })();
@@ -1987,7 +2160,7 @@ return {
 export const {
   VERSION, signal, computed, effect, useSignal, useApp,
   jsx, jsxs, h, createElement, Fragment,
-  Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, Image, Spacer, Paw,
+  Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw,
   createApp, render, transformJSX
 } = CanvasUI;
 export default CanvasUI;

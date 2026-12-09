@@ -1,7 +1,7 @@
 // canvas-ui 回归测试：node tests/run.mjs 直接跑，无需浏览器。
 // 用 canvas/document 桩挂载真实库代码，断言节点 rect 与报错行为。
 import * as UI from '../canvas-ui.js';
-const { createApp, h, jsx, Column, Row, View, Text, Button, Switch, Slider,
+const { createApp, h, jsx, Column, Row, View, Text, Button, Switch, Slider, ScrollList, ScrollView,
         signal, computed, effect, useSignal, transformJSX, VERSION } = UI;
 
 /* ---------- 浏览器环境桩 ---------- */
@@ -33,11 +33,13 @@ function fakeCanvas(w = 400, hgt = 600) {
     },
     set: (t, k, v) => { t[k] = v; return true; },
   });
+  const cbs = {};
   return {
-    width: 0, height: 0, style: {},
+    width: 0, height: 0, style: {}, _cbs: cbs,
     getContext: () => ctx,
     getBoundingClientRect: () => ({ width: w, height: hgt, left: 0, top: 0 }),
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(t, fn) { (cbs[t] ||= []).push(fn); },
+    removeEventListener() {},
     setPointerCapture() {},
   };
 }
@@ -51,6 +53,18 @@ function mount(App, w, hgt) {
   const app = createApp(fakeCanvas(w, hgt), App);
   flushFrames();
   return app;
+}
+/* 向 canvas 派发指针/滚轮事件（坐标即 CSS 像素，桩的 rect 在原点） */
+function fire(app, type, ev) {
+  (app.canvas._cbs[type] || []).forEach((fn) => fn({
+    pointerId: 1, pointerType: 'mouse', preventDefault() {}, ...ev,
+    clientX: ev.x ?? 0, clientY: ev.y ?? 0,
+  }));
+  flushFrames();
+}
+function clickAt(app, x, y) {
+  fire(app, 'pointerdown', { x, y });
+  fire(app, 'pointerup', { x, y });
 }
 function findAll(node, type, out = []) {
   if (!node) return out;
@@ -71,10 +85,10 @@ function throws(fn, pattern, name) {
 }
 
 /* ---------- 版本与导出 ---------- */
-eq(VERSION, '1.0.2', '版本号');
+eq(VERSION, '1.1.0', '版本号');
 for (const n of ['createApp','render','signal','computed','effect','useSignal',
   'jsx','jsxs','h','Column','Row','View','Text','Button','Input',
-  'Switch','Slider','ScrollList','Image','Spacer','transformJSX'])
+  'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX'])
   ok(typeof UI[n] === 'function', '导出 ' + n);
 
 ok(UI.Fragment !== undefined, '导出 Fragment');
@@ -252,6 +266,199 @@ throws(() => mount(() => h(Switch, { checked: 'false' })), /checked/, 'checked="
     ...names.map((n) => UI[n]));
   const app = mount(App);
   ok(findAll(app.root, 'Button').length === 1, 'JSX 计数器挂载');
+  app.destroy();
+}
+
+
+/* ---------- v1.1.0：ScrollView 通用滚动容器 ---------- */
+{
+  // 内容总高 = padding + 子节点固有高 + margin + gap；容器高不被内容撑大
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 200, padding: 10, gap: 10 },
+    h(View, { height: 100 }), h(View, { height: 100, marginTop: 20 }), h(View, { height: 100 }))));
+  const sv = findAll(app.root, 'ScrollView')[0];
+  eq(sv.rect.h, 200, 'ScrollView 容器高固定');
+  eq(sv._contentH, 10 + 100 + 10 + 20 + 100 + 10 + 100 + 10, 'ScrollView 内容总高含 padding/margin/gap');
+  eq(findAll(app.root, 'View')[0].rect.y, 10, 'ScrollView 首个子节点 y');
+  eq(findAll(app.root, 'View')[0].rect.w, 380, 'ScrollView 子节点默认 stretch 占满内容宽');
+  app.destroy();
+}
+{
+  // 滚动偏移：子节点 rect 随 scrollY 上移；超界钳制
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 200 },
+    h(View, { height: 300 }), h(View, { height: 300 }))));
+  const sv = findAll(app.root, 'ScrollView')[0];
+  sv.state.scrollY = 150; app.relayout(); flushFrames();
+  eq(findAll(app.root, 'View')[1].rect.y, 150, '滚动 150 后第二个子节点 y=300-150');
+  sv.state.scrollY = 9999; app.relayout(); flushFrames();
+  eq(sv.state.scrollY, 400, 'scrollY 钳制到内容高-容器高');
+  eq(findAll(app.root, 'View')[1].rect.y, -100, '钳制后子节点 y 正确');
+  app.destroy();
+}
+{
+  // 内容变短时钳制
+  const many = signal(true);
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 200 },
+    ...(many.get() ? [h(View, { height: 500 })] : [h(View, { height: 100 })]))));
+  const sv = findAll(app.root, 'ScrollView')[0];
+  sv.state.scrollY = 300; app.relayout(); flushFrames();
+  eq(sv.state.scrollY, 300, '内容够长时 scrollY 保持');
+  many.set(false); flushFrames();
+  eq(findAll(app.root, 'ScrollView')[0].state.scrollY, 0, '内容变短后 scrollY 钳制回 0');
+  app.destroy();
+}
+{
+  // resize 变高时钳制（根 Column 里 flex 占满，改 cssH 模拟窗口变高）
+  const app = mount(() => h(Column, null,
+    h(ScrollView, { flex: 1 }, h(View, { height: 800 }))), 400, 600);
+  const sv = findAll(app.root, 'ScrollView')[0];
+  sv.state.scrollY = 200; app.relayout(); flushFrames();
+  eq(sv.state.scrollY, 200, 'resize 前 scrollY=200（max=800-600）');
+  app.cssH = 900; app.relayout(); flushFrames();
+  eq(findAll(app.root, 'ScrollView')[0].state.scrollY, 0, '容器变高到装得下内容后 scrollY 钳制回 0');
+  app.destroy();
+}
+{
+  // 命中偏移：滚进来的按钮点得准，滚出去的点不到，视口外的延伸区也点不到
+  let clicks = 0;
+  const app = mount(() => h(Column, null,
+    h(ScrollView, { height: 200 },
+      h(View, { height: 300 }),
+      h(Button, { height: 50, onClick: () => clicks++ }, '深处按钮'),
+      h(View, { height: 300 }))));
+  clickAt(app, 200, 100); // 按钮还在视口下方
+  eq(clicks, 0, '未滚到时按钮点不到');
+  const sv = findAll(app.root, 'ScrollView')[0];
+  sv.state.scrollY = 250; app.relayout(); flushFrames();
+  // 按钮内容 y=300..350，屏幕 y=50..100
+  clickAt(app, 200, 75);
+  eq(clicks, 1, '滚进视口后按钮点得准');
+  clickAt(app, 200, 225); // 视口下方（ScrollView 高 200），按钮 rect 不在此，但防延伸误点
+  eq(clicks, 1, '视口外点击不误触');
+  sv.state.scrollY = 400; app.relayout(); flushFrames();
+  clickAt(app, 200, 75); // 按钮已滚出视口上方
+  eq(clicks, 1, '滚出视口后按钮点不到');
+  app.destroy();
+}
+{
+  // 滚轮 + onScroll 通知（非受控）；拖拽滚动且松手不误触 click
+  const seen = [];
+  let clicks = 0;
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 200, onScroll: (v) => seen.push(v) },
+    h(Button, { height: 50, onClick: () => clicks++ }, '顶部按钮'),
+    h(View, { height: 600 }))));
+  fire(app, 'wheel', { x: 200, y: 100, deltaY: 120 });
+  const sv = findAll(app.root, 'ScrollView')[0];
+  eq(sv.state.scrollY, 120, '滚轮滚动 ScrollView');
+  eq(seen[seen.length - 1], 120, 'onScroll 收到新位置');
+  fire(app, 'pointerdown', { x: 200, y: 25 });
+  fire(app, 'pointermove', { x: 200, y: -75 });
+  fire(app, 'pointerup', { x: 200, y: -75 });
+  ok(sv.state.scrollY > 120, '拖拽继续滚动');
+  eq(clicks, 0, '拖拽滚动后松手不误触按钮 click');
+  app.destroy();
+}
+{
+  // 受控 scrollTop：滚轮只调 onScroll，父组件写回才动；越界 prop 显示钳制
+  const top = signal(0);
+  const app = mount(() => h(Column, null, h(ScrollView, {
+      height: 200, scrollTop: top.get(), onScroll: (v) => top.set(v) },
+    h(View, { height: 600 }))));
+  fire(app, 'wheel', { x: 200, y: 100, deltaY: 90 });
+  eq(top.get(), 90, '受控模式滚轮经 onScroll 写回');
+  eq(findAll(app.root, 'View')[0].rect.y, -90, '受控 scrollTop 生效于布局');
+  top.set(99999); flushFrames();
+  eq(findAll(app.root, 'View')[0].rect.y, -400, '受控 scrollTop 越界显示钳制');
+  app.destroy();
+}
+{
+  // 嵌套滚轮链：内层 ScrollList 先滚，到边界剩余传外层 ScrollView
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 300 },
+    h(View, { height: 100 }),
+    h(ScrollList, { height: 100, rowHeight: 50,
+      items: Array.from({ length: 10 }, (_, i) => i),
+      renderItem: (i) => h(Text, null, '行' + i) }),
+    h(View, { height: 500 }))));
+  const outer = findAll(app.root, 'ScrollView')[0];
+  const inner = findAll(app.root, 'ScrollList')[0];
+  // 内层 maxScroll = 10*50-100 = 400；一次滚 500：内层吃 400，外层吃 100
+  fire(app, 'wheel', { x: 200, y: 150, deltaY: 500 });
+  eq(inner.state.scrollY, 400, '嵌套滚轮内层先到边界');
+  eq(outer.state.scrollY, 100, '剩余 delta 传给外层');
+  // 反向：内层先回，剩余传外层
+  fire(app, 'wheel', { x: 200, y: 150, deltaY: -450 }); // 内层此时屏幕 y=100..200
+  eq(inner.state.scrollY, 0, '反向滚轮内层先回顶');
+  eq(outer.state.scrollY, 50, '反向剩余传外层');
+  app.destroy();
+}
+{
+  // 嵌套 ScrollView 套 ScrollView；内层不超高时滚轮直接滚外层
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 300 },
+    h(ScrollView, { height: 100 }, h(View, { height: 80 })),
+    h(View, { height: 500 }))));
+  const [outer, inner] = findAll(app.root, 'ScrollView');
+  fire(app, 'wheel', { x: 200, y: 50, deltaY: 60 });
+  eq(inner.state.scrollY || 0, 0, '内层不超高不滚');
+  eq(outer.state.scrollY, 60, '滚轮落到外层');
+  app.destroy();
+}
+{
+  // 内容比容器矮：justify center 生效；不滚
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 300, justify: 'center' },
+    h(View, { height: 100 }))));
+  eq(findAll(app.root, 'View')[0].rect.y, 100, '内容矮时 justify center 居中');
+  fire(app, 'wheel', { x: 200, y: 150, deltaY: 60 });
+  eq(findAll(app.root, 'ScrollView')[0].state.scrollY || 0, 0, '内容不超高时滚轮不滚');
+  app.destroy();
+}
+{
+  // resetScroll 变化回顶（与 ScrollList 同语义）
+  const tab = signal('a');
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 200, resetScroll: tab.get() },
+    h(View, { height: 600 }))));
+  const sv = findAll(app.root, 'ScrollView')[0];
+  sv.state.scrollY = 200;
+  tab.set('b'); flushFrames();
+  eq(findAll(app.root, 'ScrollView')[0].state.scrollY, 0, 'resetScroll 变化回顶');
+  app.destroy();
+}
+// ScrollView 报错类：未知 prop / 横向 / flex 子节点 / 类型
+throws(() => mount(() => h(ScrollView, { widht: 100 })), /width/, 'ScrollView widht 报错并建议');
+throws(() => mount(() => h(ScrollView, { direction: 'row' })), /纵向/, 'ScrollView direction 提示只做纵向');
+throws(() => mount(() => h(ScrollView, { horizontal: true })), /横向/, 'horizontal 提示不支持');
+throws(() => mount(() => h(ScrollView, { overflowY: 'auto' })), /ScrollView/, 'overflowY 提示用 ScrollView');
+throws(() => mount(() => h(ScrollView, { height: 200 }, h(View, { flex: 1 }))),
+  /flex/, 'ScrollView 直接子节点 flex 报错');
+throws(() => mount(() => h(ScrollView, { height: 200 }, h(SpacerShim(), null))),
+  /未知组件/, '未知组件仍报错');
+throws(() => mount(() => h(ScrollView, { height: 200, scrollTop: '100px' })),
+  /scrollTop/, 'scrollTop="100px" 报错');
+throws(() => mount(() => h(ScrollView, { height: 200, onScroll: 'x' })),
+  /onScroll/, 'onScroll 非函数报错');
+throws(() => mount(() => h(ScrollView, { height: 200, scrollbar: 'false' })),
+  /scrollbar/, 'scrollbar="false" 报错');
+function SpacerShim() { return null; }
+{
+  // flex 用在更深层固定高容器里不受影响；scrollTop 纯数字字符串转换
+  const app = mount(() => h(Column, null, h(ScrollView, { height: 200, scrollTop: '50' },
+    h(View, { height: 100 }, h(Row, null, h(View, { flex: 1, height: 20 }))),
+    h(View, { height: 400 }))));
+  eq(findAll(app.root, 'View')[0].rect.y, -50, 'scrollTop="50" 自动转换且生效');
+  app.destroy();
+}
+{
+  // JSX 链路：ScrollView 在 transformJSX 里可用
+  const src = `function App() { return (
+    <ScrollView height={200} padding={16} gap={12}>
+      <Text size={20} weight={700}>标题</Text>
+      <View height={400} background="chip" radius={12} />
+      <Button onClick={() => {}}>底部按钮</Button>
+    </ScrollView>); }`;
+  const names = Object.keys(UI).filter((n) => n !== 'default');
+  const App = new Function(...names, transformJSX(src) + '; return App;')(
+    ...names.map((n) => UI[n]));
+  const app = mount(App);
+  eq(findAll(app.root, 'ScrollView').length, 1, 'JSX ScrollView 挂载');
+  ok(findAll(app.root, 'ScrollView')[0]._contentH > 200, 'JSX ScrollView 内容超高可滚');
   app.destroy();
 }
 

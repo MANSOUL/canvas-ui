@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScrollView 通用滚动 · canvas-ui 示例</title>
+<style>
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:#f7f1e8; display:flex; flex-direction:column; align-items:center; padding:24px; }
+  h1 { font-size:18px; color:#4a3728; }
+  p { color:#8a7460; font-size:14px; max-width:560px; }
+  canvas { width:min(480px,92vw); height:560px; border-radius:20px;
+            box-shadow:0 12px 40px rgba(90,60,30,.18); background:#fffaf2; }
+</style>
+</head>
+<body>
+<h1>ScrollView 通用滚动容器</h1>
+<p>标题、图片占位、表单、长文本、嵌套列表混在一页里滚：滚轮、拖拽、惯性、滚动条都有。
+内层列表滚到边界后，滚轮会继续传给外层。源码就在本文件里，用库自带的 transformJSX 转译——双击打开或任意静态伺服即可。</p>
+<canvas id="app"></canvas>
+
+<script type="text/jsx" id="app-jsx">
+function App() {
+  const name = useSignal('');
+  const notify = useSignal(true);
+  const level = useSignal(40);
+  const saved = useSignal('');
+  const rows = Array.from({ length: 30 }, (_, i) => '嵌套列表第 ' + (i + 1) + ' 行');
+  return (
+    <Column padding={20} gap={12}>
+      <Row align="center" gap={10}>
+        <Paw size={36} />
+        <Column gap={2}>
+          <Text size={20} weight={700}>一页滚到底</Text>
+          <Text size={13} color="sub">ScrollView 里什么都能放，不限等高行</Text>
+        </Column>
+      </Row>
+      <ScrollView flex={1} padding={16} gap={14} background="card" radius={18} border>
+        <Text size={22} weight={700}>混合内容示例</Text>
+        <Image height={160} radius={14} />
+        <Text size={13} color="sub">↑ 图片占位（Image 不给 src 时是主题色块，给 src 就画图）</Text>
+
+        <Text weight={700}>表单区</Text>
+        <Input value={name.get()} placeholder="你的名字（试试中文输入）"
+               onInput={v => name.set(v)} />
+        <Row align="center" gap={10}>
+          <Switch checked={notify.get()} onChange={v => notify.set(v)} />
+          <Text>开启通知</Text>
+        </Row>
+        <Row align="center" gap={10}>
+          <Text>音量 {level.get()}</Text>
+          <Slider flex={1} min={0} max={100} value={level.get()}
+                  onChange={v => level.set(v)} />
+        </Row>
+        <Button onClick={() => saved.set('已保存：' + (name.get() || '（没填名字）'))}>保存</Button>
+        {saved.get() ? <Text color="accent">{saved.get()}</Text> : null}
+
+        <Text weight={700}>长文本区</Text>
+        <Text wrap lineHeight={24}>
+          ScrollView 的子节点按 Column 语义正常排版：padding、gap、margin、align 都照常，
+          内容总高超过容器就可滚。直接子节点不能写 flex——内容高度是固有高度之和，
+          没有「剩余空间」可瓜分，写了会当场报错而不是静默怪异。
+          justify 只在内容比容器矮时分配空余；内容超高时没有空余，自然不生效。
+          滚出去的按钮点不到、滚进来的点得准，命中测试和裁剪都按视口算。
+        </Text>
+
+        <Text weight={700}>嵌套滚动区</Text>
+        <Text size={13} color="sub">下面是 ScrollList 套在 ScrollView 里：滚轮优先内层，到边界传外层。</Text>
+        <ScrollList height={180} rowHeight={44} items={rows}
+                    renderItem={(t) => (
+                      <Row paddingX={14} align="center"><Text>{t}</Text></Row>
+                    )} />
+
+        <Text weight={700}>到底了</Text>
+        <Text wrap lineHeight={24}>
+          受控写法：scrollTop + onScroll，和 Input 的 value + onInput 同风格；
+          不传 scrollTop 就是非受控，位置自己管。resetScroll 变化时回顶，
+          scrollbar={false} 可以藏滚动条。横向滚动暂不支持。
+        </Text>
+        <Button variant="ghost" onClick={() => saved.set('底部按钮也被点到了')}>底部按钮</Button>
+      </ScrollView>
+    </Column>
+  );
+}
+</script>
+
+<script type="module">
+import * as UI from '../canvas-ui.js';
+const src = document.getElementById('app-jsx').textContent;
+const names = Object.keys(UI).filter((n) => n !== 'default');
+const App = new Function(...names, UI.transformJSX(src) + '; return App;')(
+  ...names.map((n) => UI[n]));
+UI.createApp(document.querySelector('#app'), App);
+</script>
+</body>
+</html>

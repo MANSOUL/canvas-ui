@@ -48,11 +48,12 @@ export default {
 
 ### 不用构建工具
 
-手写 `h()` 调用：`h(Column, { padding: 24 }, h(Text, null, '你好'))`；或者用库自带的迷你转译器 `transformJSX(source)` 在浏览器里把 JSX 源码转成 `jsx()` 调用再执行（支持元素、Fragment、展开属性、条件渲染、数组 `map`；不支持 TypeScript 语法）。`examples/` 里的三个示例就是这么跑的，双击打开或任意静态伺服即可：
+手写 `h()` 调用：`h(Column, { padding: 24 }, h(Text, null, '你好'))`；或者用库自带的迷你转译器 `transformJSX(source)` 在浏览器里把 JSX 源码转成 `jsx()` 调用再执行（支持元素、Fragment、展开属性、条件渲染、数组 `map`；不支持 TypeScript 语法）。`examples/` 里的四个示例就是这么跑的，双击打开或任意静态伺服即可：
 
 - [examples/counter.html](examples/counter.html) — 计数器 + 开关
 - [examples/todo.html](examples/todo.html) — 输入框（中文 IME）+ 1000 条虚拟滚动列表
 - [examples/flex-layout.html](examples/flex-layout.html) — flex / margin / flexShrink / justify 一次看全
+- [examples/scroll-view.html](examples/scroll-view.html) — ScrollView 混合内容一页滚 + 嵌套 ScrollList
 
 ## 组件 API
 
@@ -64,7 +65,8 @@ export default {
 | `Input` | 单行输入框。`value` + `onInput(v)` 受控，或不传 value 用内部状态；`placeholder / onSubmit(v)`（回车）/ `shake`。键盘与 IME 由隐藏 DOM input 承接，光标、选区、组词下划线画回 canvas。 |
 | `Switch` | `checked` + `onChange(v)`。`checked` 只接受布尔值，写 `checked={false}`；字符串 `checked="false"` 会报错（`"false"` 在 JS 里是 truthy，有歧义）。 |
 | `Slider` | `min / max / value / onChange(v) / step`，可拖拽也可点轨道跳转。 |
-| `ScrollList` | 虚拟滚动列表：`items` 数组 + `rowHeight` + `renderItem(item, index)`。滚轮、拖拽、惯性、滚动条内置，只绘制可见行。 |
+| `ScrollList` | 虚拟滚动列表：`items` 数组 + `rowHeight` + `renderItem(item, index)`。滚轮、拖拽、惯性、滚动条内置，只绘制可见行。也支持 `scrollTop / onScroll / resetScroll / scrollbar`，语义同 ScrollView。 |
+| `ScrollView` | 通用纵向滚动容器：任意子节点按 Column 语义排版，内容超高可滚。详见下面「滚动」一节。 |
 | `Image` | `src / width / height / radius / fit(cover\|contain\|fill)`，加载完成自动重绘。 |
 | `Spacer` | 占位，常配 `flex={1}` 把两边顶开。 |
 | 自定义组件 | 普通函数，接收 props（含 children）返回 JSX，大写开头。条件渲染、列表 `map` 都是普通 JS，`key` 可选。 |
@@ -89,6 +91,33 @@ export default {
 - 尺寸/间距类不许负数（`width={-100}`、`gap={-50}` 报错）；margin、Slider 的 min/max/value 可以为负，opacity 超出 0~1 钳制。
 - 枚举拼错（`align="centre"`）报错并列出合法值。
 - 布尔 prop 只接受布尔（`checked="false"` 报错）。
+
+## 滚动：ScrollView 与 ScrollList
+
+两种滚动容器，共用同一套手势（滚轮、拖拽、惯性、滚动条）：
+
+- **ScrollList**：等高行长列表，虚拟化只画可见行，1000 行不怕。
+- **ScrollView**：任意混合内容一页滚——标题、图片、表单、长文本随便混。子节点**全量布局**（滚出视口的跳过绘制），内容几百个节点没问题，几千行等高数据请用 ScrollList。
+
+```jsx
+<ScrollView flex={1} padding={16} gap={14} background="card" radius={18} border>
+  <Text size={22} weight={700}>标题</Text>
+  <Image height={160} radius={14} />
+  <Input placeholder="表单也能放" />
+  <Text wrap>很长的正文……</Text>
+  <Button onClick={save}>保存</Button>
+</ScrollView>
+```
+
+语义（都写死在这里，不靠猜）：
+
+- **只做纵向滚动**，没有 `direction` / `horizontal` / `overflow` prop，写了会报错并指路。某一行想横向排，在里面嵌 `Row`。
+- 子节点按 Column 排：`padding / gap / margin / align`（默认 stretch 占满内容宽）照常；`justify` 只在内容比容器矮时分配空余，内容超高时没有空余、不生效。
+- **直接子节点不能写 `flex / flexGrow / flexShrink`**：内容高度是子节点固有高度之和，没有「剩余空间」可瓜分，写了当场报错。占固定高度写 `height`，撑间距用 `<Spacer height={n} />`；flex 用在更深层、高度确定的容器里不受影响。
+- 容器自身尺寸和普通节点一样：`height` 定高，或在 Column 里 `flex={1}` 占剩余；都不给且可用高无限时默认 240。所以嵌在 ScrollView 里的 ScrollList / ScrollView 不写 height 就是 240 高。
+- **受控/非受控**与 Input 同风格：不传 `scrollTop` 是非受控，位置内部管，`onScroll(v)` 只通知；传了 `scrollTop` 是受控，滚轮/拖拽/惯性只调 `onScroll(目标值)`，父组件写回才动（只传不接等于锁死）。`scrollTop` 越界（负数或超过最大值）显示时钳制。`resetScroll` 值变化时回顶；`scrollbar={false}` 藏滚动条（仍可滚）。
+- **嵌套滚动**：滚轮优先内层，内层到边界后剩余量继续传外层，全部到边界则不拦截、页面自己滚。拖拽绑定按下时最内层「可滚」的容器（内层内容不超高则绑外层），拖到边界不转交外层。Slider 拖拽优先于滚动拖拽。
+- resize 变高、内容变短时滚动位置自动钳制，不会滚过头露出空白。滚出去的节点点不到、滚进来的点得准，绘制裁剪在视口内（圆角按圆角裁）。
 
 ## 状态：signal
 
@@ -115,13 +144,14 @@ function App() {
 - **无障碍**：没有给屏幕阅读器的语义树。Flutter Web 要为此额外维护一棵隐藏 DOM，这个库还没做，认真产品请慎用。
 - **输入框是单行**的，靠隐藏 input 承接 IME；多行编辑、富文本没有。
 - **布局是简化 Flexbox**：没有 flex-wrap、绝对定位、百分比尺寸。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
+- **滚动只有纵向**：ScrollView / ScrollList 都不支持横向滚动；ScrollView 子节点全量布局，长等高列表请用虚拟化的 ScrollList。
 - **重渲染是整树展开**：signal 变化会重新跑一遍组件函数（只画可见行，列表不怕长），但别在组件函数里做重计算或副作用。
 - **迷你转译器**只覆盖常用 JSX 子集：不支持 TypeScript、正则字面量里别写 `<` 和引号。正式项目请用 esbuild/Vite 编译 JSX。
 
 ## 测试
 
 ```bash
-npm test   # node tests/run.mjs，canvas/document 桩环境，66 项断言
+npm test   # node tests/run.mjs，canvas/document 桩环境，110 项断言
 ```
 
 ## License
