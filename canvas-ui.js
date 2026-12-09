@@ -1,5 +1,5 @@
 /* ================================================================
- * canvas-ui.js  v1.1.0
+ * canvas-ui.js  v1.1.1
  * 一个把整个应用界面画在 <canvas> 上的小 UI 库，零依赖、单文件。
  *
  * 用法（ES module + JSX，配合 esbuild/vite 的 automatic runtime）：
@@ -33,7 +33,7 @@
 const CanvasUI = (() => {
 'use strict';
 
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -419,7 +419,7 @@ const COMPONENT_PROPS = {
   View: [...COMMON_PROPS, ...CONTAINER_PROPS],
   Text: [...COMMON_PROPS, 'size', 'weight', 'color', 'align', 'wrap', 'lineHeight', 'mono', 'strike', 'text'],
   Button: [...COMMON_PROPS, 'text', 'label', 'variant', 'size', 'padX', 'color', 'background', 'bg', 'radius'],
-  Input: [...COMMON_PROPS, 'value', 'placeholder', 'onInput', 'onChange', 'onSubmit', 'onEnter',
+  Input: [...COMMON_PROPS, 'value', 'placeholder', 'label', 'onInput', 'onChange', 'onSubmit', 'onEnter',
     'shake', 'size', 'padX', 'color', 'background', 'bg', 'radius'],
   Switch: [...COMMON_PROPS, 'checked', 'onChange'],
   Slider: [...COMMON_PROPS, 'min', 'max', 'value', 'step', 'round', 'onChange'],
@@ -1757,13 +1757,17 @@ function createApp(canvas, rootInput, options) {
   };
   liveApps.add(app);
 
-  /* 隐藏 input：承接键盘与 IME，本身不可见 */
+  /* 隐藏 input：承接键盘与 IME，视觉不可见但必须能 focus（组词靠它），
+   * 所以不能 display:none / inert，也不能 aria-hidden——aria-hidden 的元素
+   * 获得焦点会被 Chrome 拦截并警告（焦点不能对辅助技术隐藏）。
+   * 正确做法：它就是一个真输入框，给它可访问名称（聚焦时同步当前
+   * Input 的 label/placeholder），tabIndex=-1 不进 Tab 序、只编程聚焦。 */
   const hidden = document.createElement('input');
   hidden.type = 'text';
   hidden.autocomplete = 'off';
   hidden.autocapitalize = 'off';
   hidden.spellcheck = false;
-  hidden.setAttribute('aria-hidden', 'true');
+  hidden.setAttribute('aria-label', '文本输入');
   hidden.tabIndex = -1;
   Object.assign(hidden.style, {
     position: 'absolute', left: '0px', top: '0px', width: '120px', height: '32px',
@@ -1777,6 +1781,14 @@ function createApp(canvas, rootInput, options) {
     parent.appendChild(hidden);
   }
   app._hiddenInput = hidden;
+  /* canvas 本身没有语义树（已知限制）；至少给个默认名称，读屏浏览到时
+   * 知道这是什么。用户自己设了 aria-label 或写了 fallback 文本就不覆盖。
+   * 不加 role="application"（会劫持读屏按键）、不加 tabindex（不进 Tab 序）。 */
+  if (typeof canvas.getAttribute === 'function' && typeof canvas.setAttribute === 'function'
+      && !canvas.getAttribute('aria-label')
+      && !(canvas.textContent && canvas.textContent.trim())) {
+    canvas.setAttribute('aria-label', 'Canvas 应用界面');
+  }
   if (!canvas.style.touchAction) canvas.style.touchAction = 'none';
 
   function isDark() {
@@ -1811,6 +1823,7 @@ function createApp(canvas, rootInput, options) {
         const fresh = findByPath(app.root, app.ui.focusedPath);
         if (fresh) {
           app._focusedNode = fresh;
+          syncHiddenLabel(fresh);
           const v = inputValue(fresh);
           if (hidden.value !== v && document.activeElement === hidden) {
             const caret = Math.min(app.ui.caret, v.length);
@@ -1950,9 +1963,17 @@ function createApp(canvas, rootInput, options) {
     if (typeof node.props.onChange === 'function') node.props.onChange(v);
     app.repaint();
   }
+  /* 隐藏 input 的可访问名称跟随当前聚焦的 Input：label 优先，其次
+   * placeholder，都没有就用通用名。读屏聚焦时听到的就是这个名字。 */
+  function syncHiddenLabel(node) {
+    const name = (node && (node.props.label || node.props.placeholder)) || '文本输入';
+    hidden.setAttribute('aria-label', name);
+    hidden.placeholder = (node && node.props.placeholder) || '';
+  }
   function focusInput(node) {
     app.ui.focusedPath = node.path;
     app._focusedNode = node;
+    syncHiddenLabel(node);
     hidden.value = inputValue(node);
     hidden.style.left = node.rect.x + 'px';
     hidden.style.top = node.rect.y + 'px';

@@ -1,7 +1,7 @@
 // canvas-ui 回归测试：node tests/run.mjs 直接跑，无需浏览器。
 // 用 canvas/document 桩挂载真实库代码，断言节点 rect 与报错行为。
 import * as UI from '../canvas-ui.js';
-const { createApp, h, jsx, Column, Row, View, Text, Button, Switch, Slider, ScrollList, ScrollView,
+const { createApp, h, jsx, Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView,
         signal, computed, effect, useSignal, transformJSX, VERSION } = UI;
 
 /* ---------- 浏览器环境桩 ---------- */
@@ -12,12 +12,22 @@ globalThis.ResizeObserver = class { observe() {} disconnect() {} };
 globalThis.devicePixelRatio = 2;
 const listeners = {};
 globalThis.document = {
-  createElement: () => ({
-    style: {}, value: '', selectionStart: 0, selectionEnd: 0,
-    addEventListener() {}, removeEventListener() {}, focus() {}, blur() {},
-    setAttribute() {}, remove() {},
-    setSelectionRange() {},
-  }),
+  activeElement: null,
+  createElement: () => {
+    const el = {
+      style: {}, value: '', placeholder: '', selectionStart: 0, selectionEnd: 0,
+      parentNode: null, _attrs: {},
+      addEventListener() {}, removeEventListener() {},
+      focus() { globalThis.document.activeElement = el; },
+      blur() { if (globalThis.document.activeElement === el) globalThis.document.activeElement = null; },
+      setAttribute(k, v) { el._attrs[k] = String(v); },
+      getAttribute(k) { return k in el._attrs ? el._attrs[k] : null; },
+      removeAttribute(k) { delete el._attrs[k]; },
+      remove() {},
+      setSelectionRange() {},
+    };
+    return el;
+  },
   addEventListener: (t, fn) => { (listeners[t] ||= []).push(fn); },
   removeEventListener: () => {},
   body: { appendChild() {} },
@@ -34,8 +44,13 @@ function fakeCanvas(w = 400, hgt = 600) {
     set: (t, k, v) => { t[k] = v; return true; },
   });
   const cbs = {};
+  const parent = { style: {}, appendChild(el) { el.parentNode = parent; },
+    removeChild(el) { el.parentNode = null; } };
   return {
-    width: 0, height: 0, style: {}, _cbs: cbs,
+    width: 0, height: 0, style: {}, _cbs: cbs, _attrs: {}, textContent: '',
+    parentNode: parent,
+    setAttribute(k, v) { this._attrs[k] = String(v); },
+    getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; },
     getContext: () => ctx,
     getBoundingClientRect: () => ({ width: w, height: hgt, left: 0, top: 0 }),
     addEventListener(t, fn) { (cbs[t] ||= []).push(fn); },
@@ -85,7 +100,7 @@ function throws(fn, pattern, name) {
 }
 
 /* ---------- 版本与导出 ---------- */
-eq(VERSION, '1.1.0', '版本号');
+eq(VERSION, '1.1.1', '版本号');
 for (const n of ['createApp','render','signal','computed','effect','useSignal',
   'jsx','jsxs','h','Column','Row','View','Text','Button','Input',
   'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX'])
@@ -462,6 +477,45 @@ function SpacerShim() { return null; }
   ok(findAll(app.root, 'ScrollView')[0]._contentH > 200, 'JSX ScrollView 内容超高可滚');
   app.destroy();
 }
+
+/* ---------- 无障碍：隐藏 input 不能 aria-hidden + focus ---------- */
+{
+  const app = mount(() => h(Column, { padding: 20, gap: 12 },
+    h(Input, { placeholder: '请输入昵称', height: 40 }),
+    h(Input, { label: '邮箱地址', placeholder: 'name@example.com', height: 40 }),
+    h(Input, { height: 40 })));
+  const hidden = app._hiddenInput;
+  ok(hidden, '隐藏 input 存在');
+  eq(hidden.getAttribute('aria-hidden'), null, '隐藏 input 无 aria-hidden');
+  eq(hidden.tabIndex, -1, '隐藏 input tabindex=-1（不进 Tab 序）');
+  eq(hidden.getAttribute('aria-label'), '文本输入', '未聚焦时通用可访问名称');
+  eq(app.canvas.getAttribute('aria-label'), 'Canvas 应用界面', 'canvas 默认 aria-label');
+  const inputs = findAll(app.root, 'Input');
+  eq(inputs.length, 3, '三个 Input 挂载');
+  const clickInput = (n) => clickAt(app, n.rect.x + 10, n.rect.y + n.rect.h / 2);
+  clickInput(inputs[0]);
+  eq(document.activeElement, hidden, '点 Input 后隐藏 input 真获得焦点');
+  eq(hidden.getAttribute('aria-hidden'), null, '聚焦后仍无 aria-hidden（不触发 Chrome 拦截）');
+  eq(hidden.getAttribute('aria-label'), '请输入昵称', 'aria-label 同步 placeholder');
+  eq(hidden.placeholder, '请输入昵称', 'placeholder 同步到隐藏 input');
+  clickInput(inputs[1]);
+  eq(hidden.getAttribute('aria-label'), '邮箱地址', 'label 优先于 placeholder 作可访问名称');
+  clickInput(inputs[2]);
+  eq(hidden.getAttribute('aria-label'), '文本输入', '无 label/placeholder 时回通用名');
+  eq(hidden.placeholder, '', 'placeholder 清空不残留');
+  app.destroy();
+}
+{
+  // 用户自己给 canvas 设了 aria-label，库不覆盖
+  const c = fakeCanvas(400, 600);
+  c.setAttribute('aria-label', '我的应用');
+  const app = createApp(c, () => h(Column, null, h(Text, null, 'hi')));
+  flushFrames();
+  eq(c.getAttribute('aria-label'), '我的应用', '用户 aria-label 不被覆盖');
+  app.destroy();
+}
+throws(() => mount(() => h(Column, null, h(Input, { label: {} }))),
+  /label/, 'Input label 非字符串报错');
 
 console.log(`\n${pass} 通过，${fail} 失败`);
 process.exit(fail ? 1 : 0);

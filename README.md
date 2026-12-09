@@ -62,7 +62,7 @@ export default {
 | `Column` / `Row` / `View` | 布局容器。Column 纵向、Row 横向、View 是带背景的盒子（纵向排子节点）。没有 `direction` prop，想横向排请嵌 `Row`。 |
 | `Text` | `size / weight / color / align(left\|center\|right) / wrap / lineHeight / mono / strike`。子节点是文字，可混表达式。默认不换行、超宽省略，`wrap` 开启换行。 |
 | `Button` | `onClick(e)`、`variant="ghost"` 次要样式、`size / padX / height / background / color / radius`。事件对象有 `e.x / e.y / e.app / e.stopPropagation()`。 |
-| `Input` | 单行输入框。`value` + `onInput(v)` 受控，或不传 value 用内部状态；`placeholder / onSubmit(v)`（回车）/ `shake`。键盘与 IME 由隐藏 DOM input 承接，光标、选区、组词下划线画回 canvas。 |
+| `Input` | 单行输入框。`value` + `onInput(v)` 受控，或不传 value 用内部状态；`placeholder / label / onSubmit(v)`（回车）/ `shake`。键盘与 IME 由隐藏 DOM input 承接，光标、选区、组词下划线画回 canvas。`label` 是给屏幕阅读器的可访问名称（不显示），不传则用 `placeholder`。 |
 | `Switch` | `checked` + `onChange(v)`。`checked` 只接受布尔值，写 `checked={false}`；字符串 `checked="false"` 会报错（`"false"` 在 JS 里是 truthy，有歧义）。 |
 | `Slider` | `min / max / value / onChange(v) / step`，可拖拽也可点轨道跳转。 |
 | `ScrollList` | 虚拟滚动列表：`items` 数组 + `rowHeight` + `renderItem(item, index)`。滚轮、拖拽、惯性、滚动条内置，只绘制可见行。也支持 `scrollTop / onScroll / resetScroll / scrollbar`，语义同 ScrollView。 |
@@ -141,7 +141,7 @@ function App() {
 ## 已知限制（如实写）
 
 - **文字不能选中复制**，也没有查找、SEO——canvas 里只有像素。
-- **无障碍**：没有给屏幕阅读器的语义树。Flutter Web 要为此额外维护一棵隐藏 DOM，这个库还没做，认真产品请慎用。
+- **无障碍**：没有给屏幕阅读器的语义树，canvas 里的文字/按钮读屏读不到（Flutter Web 要为此额外维护一棵隐藏 DOM，这个库还没做，认真产品请慎用）。例外是输入框：承接 IME 的隐藏 input 是真 DOM 输入框，聚焦时读屏能读到它的可访问名称（`label`，没传用 `placeholder`）和已输入内容；canvas 元素本身带默认 `aria-label="Canvas 应用界面"`，可自行覆盖。
 - **输入框是单行**的，靠隐藏 input 承接 IME；多行编辑、富文本没有。
 - **布局是简化 Flexbox**：没有 flex-wrap、绝对定位、百分比尺寸。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
 - **滚动只有纵向**：ScrollView / ScrollList 都不支持横向滚动；ScrollView 子节点全量布局，长等高列表请用虚拟化的 ScrollList。
