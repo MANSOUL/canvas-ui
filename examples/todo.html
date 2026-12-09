@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>待办列表 · canvas-ui 示例</title>
+<style>
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:#f7f1e8; display:flex; flex-direction:column; align-items:center; padding:24px; }
+  h1 { font-size:18px; color:#4a3728; }
+  p { color:#8a7460; font-size:14px; max-width:560px; }
+  canvas { width:min(480px,92vw); height:560px; border-radius:20px;
+            box-shadow:0 12px 40px rgba(90,60,30,.18); background:#fffaf2; }
+</style>
+</head>
+<body>
+<h1>待办列表</h1>
+<p>Input 输入（支持中文 IME）、回车添加、ScrollList 虚拟滚动 1000 条。整个界面画在下面这块 canvas 上，DOM 里没有可见控件。源码就在本文件里，用库自带的 transformJSX 在浏览器里转译 JSX——双击打开或任意静态伺服即可。</p>
+<canvas id="app"></canvas>
+
+<script type="text/jsx" id="app-jsx">
+function App() {
+  const draft = useSignal('');
+  const items = useSignal(
+    Array.from({ length: 1000 }, (_, i) => ({ id: i, text: '待办事项 #' + (i + 1), done: i % 7 === 0 })));
+  const add = () => {
+    const t = draft.get().trim();
+    if (!t) return;
+    items.set(list => [{ id: Date.now(), text: t, done: false }, ...list]);
+    draft.set('');
+  };
+  return (
+    <Column padding={20} gap={12}>
+      <Text size={24} weight={700}>待办 {items.get().filter(t => !t.done).length} / {items.get().length}</Text>
+      <Row gap={8}>
+        <Input flex={1} value={draft.get()} placeholder="输入新待办，回车添加"
+               onInput={v => draft.set(v)} onSubmit={add} />
+        <Button onClick={add}>添加</Button>
+      </Row>
+      <ScrollList flex={1} items={items.get()} rowHeight={48}
+        renderItem={(item) => (
+          <Row key={item.id} padding={[0, 12]} gap={10} align="center"
+               onClick={() => items.set(list => list.map(t =>
+                 t.id === item.id ? { ...t, done: !t.done } : t))}>
+            <Text size={18}>{item.done ? '✓' : '○'}</Text>
+            <Text flex={1} strike={item.done} color={item.done ? 'faint' : 'ink'}>{item.text}</Text>
+          </Row>
+        )} />
+    </Column>
+  );
+}
+</script>
+
+<script type="module">
+import * as UI from '../canvas-ui.js';
+const src = document.getElementById('app-jsx').textContent;
+const names = Object.keys(UI).filter((n) => n !== 'default');
+const App = new Function(...names, UI.transformJSX(src) + '; return App;')(
+  ...names.map((n) => UI[n]));
+UI.createApp(document.querySelector('#app'), App);
+</script>
+</body>
+</html>

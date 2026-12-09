@@ -1,0 +1,129 @@
+# canvas-ui.js
+
+**用 JSX 写 Canvas 应用**：声明式组件 + 简化 Flexbox 布局 + Canvas2D 渲染 + signals 状态，单文件、零依赖。整个界面画在一块 `<canvas>` 上——按钮、输入框、虚拟列表全是画的，DOM 里没有可见控件。
+
+```jsx
+import { createApp, useSignal, Column, Text, Button } from './canvas-ui.js'
+
+function App() {
+  const count = useSignal(0)
+  return (
+    <Column padding={24} gap={12} align="start">
+      <Text size={24} weight={700}>计数 {count.get()}</Text>
+      <Button onClick={() => count.set(c => c + 1)}>+1</Button>
+    </Column>
+  )
+}
+createApp(document.querySelector('#app'), App)
+```
+
+## 为什么
+
+Flutter Web、Compose Multiplatform for Web 都是这条路线：不用 DOM，自己布局、自己画像素，换来跨平台一致的视觉。这个库是同一思想的 JS 极简版——核心四层（声明式节点树、Flex 布局、Canvas2D 渲染、命中测试 / IME / 虚拟滚动）都在一个文件里，注释齐全，可以直接读源码。
+
+和 DOM 框架（React/Vue）的区别：没有 DOM 树、没有 CSS，布局和绘制全自己算；代价也和 Flutter Web 同类——文字不能选中复制、没有无障碍语义树、SEO 不友好。**适合应用界面，不适合内容页。**
+
+## 快速开始
+
+把 `canvas-ui.js` 放到你的项目里，准备一块 canvas。JSX 需要编译，三种姿势任选：
+
+### esbuild（automatic runtime）
+
+库导出了 `jsx / jsxs / Fragment`，仓库里带了垫片 `canvas-ui/jsx-runtime.js`：
+
+```bash
+esbuild app.jsx --bundle --jsx=automatic --jsx-import-source=./canvas-ui
+```
+
+### Vite
+
+```js
+// vite.config.js
+export default {
+  esbuild: { jsx: 'automatic', jsxImportSource: './canvas-ui' }
+}
+```
+
+（路径按你的目录结构调整；垫片内容就是一行 `export { jsx, jsxs, Fragment } from '../canvas-ui.js'`。）
+
+### 不用构建工具
+
+手写 `h()` 调用：`h(Column, { padding: 24 }, h(Text, null, '你好'))`；或者用库自带的迷你转译器 `transformJSX(source)` 在浏览器里把 JSX 源码转成 `jsx()` 调用再执行（支持元素、Fragment、展开属性、条件渲染、数组 `map`；不支持 TypeScript 语法）。`examples/` 里的三个示例就是这么跑的，双击打开或任意静态伺服即可：
+
+- [examples/counter.html](examples/counter.html) — 计数器 + 开关
+- [examples/todo.html](examples/todo.html) — 输入框（中文 IME）+ 1000 条虚拟滚动列表
+- [examples/flex-layout.html](examples/flex-layout.html) — flex / margin / flexShrink / justify 一次看全
+
+## 组件 API
+
+| 组件 | 说明 |
+|---|---|
+| `Column` / `Row` / `View` | 布局容器。Column 纵向、Row 横向、View 是带背景的盒子（纵向排子节点）。没有 `direction` prop，想横向排请嵌 `Row`。 |
+| `Text` | `size / weight / color / align(left\|center\|right) / wrap / lineHeight / mono / strike`。子节点是文字，可混表达式。默认不换行、超宽省略，`wrap` 开启换行。 |
+| `Button` | `onClick(e)`、`variant="ghost"` 次要样式、`size / padX / height / background / color / radius`。事件对象有 `e.x / e.y / e.app / e.stopPropagation()`。 |
+| `Input` | 单行输入框。`value` + `onInput(v)` 受控，或不传 value 用内部状态；`placeholder / onSubmit(v)`（回车）/ `shake`。键盘与 IME 由隐藏 DOM input 承接，光标、选区、组词下划线画回 canvas。 |
+| `Switch` | `checked` + `onChange(v)`。`checked` 只接受布尔值，写 `checked={false}`；字符串 `checked="false"` 会报错（`"false"` 在 JS 里是 truthy，有歧义）。 |
+| `Slider` | `min / max / value / onChange(v) / step`，可拖拽也可点轨道跳转。 |
+| `ScrollList` | 虚拟滚动列表：`items` 数组 + `rowHeight` + `renderItem(item, index)`。滚轮、拖拽、惯性、滚动条内置，只绘制可见行。 |
+| `Image` | `src / width / height / radius / fit(cover\|contain\|fill)`，加载完成自动重绘。 |
+| `Spacer` | 占位，常配 `flex={1}` 把两边顶开。 |
+| 自定义组件 | 普通函数，接收 props（含 children）返回 JSX，大写开头。条件渲染、列表 `map` 都是普通 JS，`key` 可选。 |
+
+## 布局 props
+
+- **padding / gap**：padding 数字，或数组简写 `[全部]` / `[上下, 左右]` / `[上, 左右, 下]` / `[上, 右, 下, 左]`，或 `{top, right, bottom, left}`；也有 `paddingX / paddingY / paddingTop` 等变体（单边优先级最高）。不能为负。
+- **margin**：外边距，真实现——占空间但不画背景、不响应点击。写法同 padding。主轴上与 gap 叠加、相邻 margin **不折叠**（和 CSS 不同）；交叉轴 stretch 时扣掉自己的 margin。可以为负。
+- **flex / flexShrink**：`flex`（flexGrow）在主轴按比例瓜分剩余空间。`flexShrink` 是空间不足时的压缩比例（按 flexShrink × 基础尺寸压缩，下限 `minWidth / minHeight`）；**默认 0**（和 CSS 默认 1 不同），不传不压缩。
+- **align / justify**：align 是交叉轴对齐 `start | center | end | stretch`（默认 stretch，所以 Column 里的按钮默认拉满宽度）；justify 是主轴分布 `start | center | end | space-between | space-around | space-evenly`。也接受 CSS 习惯的 `flex-start / flex-end`。
+- **width / height**：固定尺寸（数字，CSS 像素），是含 padding 的**外框总宽/总高**（border-box）。不传按内容测量：Column 里默认 stretch 占满父宽，Row 里默认内容宽、`flex={1}` 占剩余。根节点强制撑满 canvas，width/height 不生效。
+- **background / color**：颜色值，或主题 token：`bg / card / ink / sub / faint / accent / accent2 / accentInk / line / chip / rowHover / track / doneInk`，用 token 的颜色随深色主题过渡。
+- **radius / border / shadow**：圆角、描边、投影开关。
+- **onClick 等事件**：任何节点都能挂 `onClick / onPointerDown`，事件从目标向根冒泡，`e.stopPropagation()` 截停。
+
+### 传错会报错，不静默
+
+这个库的态度：**静默失败比不支持更伤人**。所以：
+
+- 未知/拼错的 prop 直接报错并建议最接近的已知 prop（`widht` → width，`direction` → 提示嵌 Row），style 对象里的键同等校验。
+- 数值 props 必须传数字。纯数字字符串 `height="100"` 自动转换；`height="100%"`、`height="100px"` 不支持，报错指出是哪个 prop。想占满父元素靠 stretch / `flex={1}`，不要写百分比。
+- 尺寸/间距类不许负数（`width={-100}`、`gap={-50}` 报错）；margin、Slider 的 min/max/value 可以为负，opacity 超出 0~1 钳制。
+- 枚举拼错（`align="centre"`）报错并列出合法值。
+- 布尔 prop 只接受布尔（`checked="false"` 报错）。
+
+## 状态：signal
+
+```js
+import { signal, computed, effect, useSignal } from './canvas-ui.js'
+
+const count = signal(0)              // 组件外定义，全局共享
+const doubled = computed(() => count.get() * 2)
+effect(() => console.log('变了', count.get()))
+
+function App() {
+  const local = useSignal(0)         // 组件内定义，跨重渲染保留
+  return <Button onClick={() => local.set(c => c + 1)}>{local.get()}</Button>
+}
+```
+
+渲染时读过的 signal 变了，组件树自动重新展开并重绘；滚动位置、输入框焦点等内部状态按节点位置保留。`useSignal` 不要写在条件分支里，顺序要稳定。
+
+`createApp(canvas, App, options)` 的 options：`dark` 传 `signal<boolean>` 控制深色主题（颜色逐帧插值）；`onStats` 每 600ms 回调 `{fps, paints, visibleRows}`；`background` 画布底色。返回的 app 有 `destroy() / repaint() / burst(x, y) / stats`。别名 `render(App, canvas)` 也可用。
+
+## 已知限制（如实写）
+
+- **文字不能选中复制**，也没有查找、SEO——canvas 里只有像素。
+- **无障碍**：没有给屏幕阅读器的语义树。Flutter Web 要为此额外维护一棵隐藏 DOM，这个库还没做，认真产品请慎用。
+- **输入框是单行**的，靠隐藏 input 承接 IME；多行编辑、富文本没有。
+- **布局是简化 Flexbox**：没有 flex-wrap、绝对定位、百分比尺寸。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
+- **重渲染是整树展开**：signal 变化会重新跑一遍组件函数（只画可见行，列表不怕长），但别在组件函数里做重计算或副作用。
+- **迷你转译器**只覆盖常用 JSX 子集：不支持 TypeScript、正则字面量里别写 `<` 和引号。正式项目请用 esbuild/Vite 编译 JSX。
+
+## 测试
+
+```bash
+npm test   # node tests/run.mjs，canvas/document 桩环境，66 项断言
+```
+
+## License
+
+MIT © MANSOUL

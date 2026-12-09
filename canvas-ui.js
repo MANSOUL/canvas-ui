@@ -1,0 +1,1993 @@
+/* ================================================================
+ * canvas-ui.js  v1.0.2
+ * 一个把整个应用界面画在 <canvas> 上的小 UI 库，零依赖、单文件。
+ *
+ * 用法（ES module + JSX，配合 esbuild/vite 的 automatic runtime）：
+ *   import { createApp, useSignal, Column, Text, Button } from './canvas-ui.js'
+ *   function App() {
+ *     const count = useSignal(0)
+ *     return (
+ *       <Column padding={20} gap={12}>
+ *         <Text size={22} weight={700}>计数 {count.get()}</Text>
+ *         <Button onClick={() => count.set(c => c + 1)}>+1</Button>
+ *       </Column>
+ *     )
+ *   }
+ *   createApp(document.querySelector('#app'), App)
+ *
+ * 不用 JSX 也可以手写 h() / jsx()；浏览器里没构建工具时，
+ * 可以用 transformJSX(source) 把 JSX 源码转成 jsx() 调用再执行。
+ *
+ * 数值 props（width/height/padding/margin/gap/flex/size 等）传数字（CSS 像素）；
+ * 纯数字字符串如 height="100" 会自动转换，带单位/百分比的字符串会报错。
+ * 未知/拼错的 prop、负数尺寸、枚举拼错、checked="false" 这类布尔字符串
+ * 也都会当场抛中文错误，不静默忽略。margin 与 flexShrink 是真实现的。
+ *
+ * 已知代价（和 Flutter Web 同类）：文字不能选中复制、没有无障碍
+ * 语义树、SEO 不友好；文本输入靠一个隐藏的 <input> 承接 IME。
+ * ================================================================ */
+const CanvasUI = (() => {
+'use strict';
+
+const VERSION = '1.0.2';
+const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+/* ---------------- signals：细粒度响应式 ---------------- */
+let activeEffect = null;
+
+function signal(initial) {
+  let value = initial;
+  const subs = new Set();
+  return {
+    get() {
+      if (activeEffect) { subs.add(activeEffect); activeEffect.deps.add(subs); }
+      return value;
+    },
+    peek() { return value; },
+    set(next) {
+      const v = typeof next === 'function' ? next(value) : next;
+      if (Object.is(v, value)) return;
+      value = v;
+      [...subs].forEach(fn => fn());
+    },
+    subscribe(fn) { subs.add(fn); return () => subs.delete(fn); }
+  };
+}
+
+function effect(fn) {
+  const run = () => {
+    run.deps.forEach(s => s.delete(run));
+    run.deps.clear();
+    const prev = activeEffect;
+    activeEffect = run;
+    try { fn(); } finally { activeEffect = prev; }
+  };
+  run.deps = new Set();
+  run();
+  const dispose = () => { run.deps.forEach(s => s.delete(run)); run.deps.clear(); };
+  dispose.run = run;
+  return dispose;
+}
+
+function computed(fn) {
+  const s = signal(undefined);
+  effect(() => s.set(fn()));
+  return { get: () => s.get(), peek: () => s.peek() };
+}
+
+/* ---------------- JSX 运行时 ----------------
+ * automatic runtime 风格：<Text size={20}>hi</Text>
+ *   => jsx(Text, { size: 20, children: 'hi' })
+ * 也支持手写 h(Text, { size: 20 }, 'hi')。
+ */
+const Fragment = Symbol('CanvasUI.Fragment');
+
+function jsx(type, props, key) {
+  props = props || {};
+  const { children, ...rest } = props;
+  return {
+    type,
+    props: rest,
+    children: children === undefined ? [] : children,
+    key: key !== undefined ? key : props.key
+  };
+}
+const jsxs = jsx;
+function h(type, props, ...children) {
+  return jsx(type, { ...(props || {}), children: children.length <= 1 ? children[0] : children });
+}
+const createElement = h;
+
+/* 内置组件：本身是函数（可直接调用），带 _builtin 标记供展开器识别 */
+function builtin(name) {
+  const fn = (props) => jsx(name, props || {});
+  fn._builtin = name;
+  Object.defineProperty(fn, 'name', { value: name });
+  return fn;
+}
+const Column = builtin('Column');
+const Row = builtin('Row');
+const View = builtin('View');
+const Text = builtin('Text');
+const Button = builtin('Button');
+const Input = builtin('Input');
+const Switch = builtin('Switch');
+const Slider = builtin('Slider');
+const ScrollList = builtin('ScrollList');
+const Image = builtin('Image');
+const Spacer = builtin('Spacer');
+const Paw = builtin('Paw');
+const BUILTINS = { Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, Image, Spacer, Paw };
+const LOWERCASE_ALIASES = {};
+Object.keys(BUILTINS).forEach(k => { LOWERCASE_ALIASES[k.toLowerCase()] = k; });
+
+/* ---------------- hooks（组件内状态） ---------------- */
+let hookCtx = null;
+function useSignal(initial) {
+  if (!hookCtx) throw new Error('useSignal 只能在组件函数里调用');
+  const i = hookCtx.index++;
+  if (!hookCtx.slots[i]) {
+    hookCtx.slots[i] = signal(typeof initial === 'function' ? initial() : initial);
+  }
+  return hookCtx.slots[i];
+}
+function useApp() {
+  if (!hookCtx) throw new Error('useApp 只能在组件函数里调用');
+  return hookCtx.app;
+}
+
+/* ---------------- 迷你 JSX 转译器 ----------------
+ * 把 JSX 转成 jsx() 调用。支持：元素/自闭合/Fragment、字符串与
+ * {表达式} 属性、展开属性、文本/表达式/嵌套子节点、条件渲染与
+ * 数组 map（就是普通 JS 表达式）。不支持 TypeScript 语法；
+ * 正则字面量里不要出现 < 和引号。
+ * 出错时抛 Error，带 .line（源码行号）。
+ */
+function transformJSX(source) {
+  source = String(source);
+  let i = 0, line = 1;
+  const n = source.length;
+
+  function fail(msg, atLine) {
+    const e = new Error(msg);
+    e.line = atLine || line;
+    throw e;
+  }
+  function advance(count) {
+    for (let k = 0; k < (count || 1) && i < n; k++) {
+      if (source[i] === '\n') line++;
+      i++;
+    }
+  }
+  function readQuoted(quote) {
+    let out = source[i]; advance();
+    while (i < n) {
+      const ch = source[i]; out += ch; advance();
+      if (ch === '\\') { if (i < n) { out += source[i]; advance(); } }
+      else if (ch === quote) break;
+      else if (ch === '\n' && quote !== '`') fail('字符串没有闭合');
+    }
+    return out;
+  }
+  function readTemplate() {
+    let out = '`'; advance();
+    while (i < n) {
+      const ch = source[i];
+      if (ch === '\\') { out += ch; advance(); if (i < n) { out += source[i]; advance(); } continue; }
+      if (ch === '`') { out += ch; advance(); return out; }
+      if (ch === '$' && source[i + 1] === '{') {
+        out += '${'; advance(2);
+        out += transformCode(true);
+        if (source[i] !== '}') fail('模板字符串的 ${} 没有闭合');
+        out += '}'; advance();
+        continue;
+      }
+      out += ch; advance();
+    }
+    fail('模板字符串没有闭合');
+  }
+  function readComment() {
+    if (source[i + 1] === '/') {
+      let out = '';
+      while (i < n && source[i] !== '\n') { out += source[i]; advance(); }
+      return out;
+    }
+    let out = '/*'; advance(2);
+    while (i < n && !(source[i] === '*' && source[i + 1] === '/')) { out += source[i]; advance(); }
+    if (i >= n) fail('注释没有闭合');
+    out += '*/'; advance(2);
+    return out;
+  }
+
+  const EXPR_START = new Set([null, '(', '=', ',', ':', '[', '{', ';', '?', '!', '&', '|', '>', '}', '=>', '&&', '||', '??', '...', 'return', 'typeof', 'case', 'do', 'else', 'yield', 'await']);
+  const KEYWORDS_EXPR = new Set(['return', 'typeof', 'case', 'do', 'else', 'yield', 'await', 'new', 'in', 'of', 'instanceof', 'void', 'delete']);
+
+  /* 扫描普通 JS 代码；endBrace=true 时停在未匹配的 } 前（不消费） */
+  function transformCode(endBrace) {
+    let out = '', depth = 0, last = null;
+    while (i < n) {
+      const ch = source[i];
+      if (endBrace && ch === '}' && depth === 0) return out;
+      if (/\s/.test(ch)) { out += ch; advance(); continue; }
+      if (ch === '"' || ch === "'") { out += readQuoted(ch); last = 'value'; continue; }
+      if (ch === '`') { out += readTemplate(); last = 'value'; continue; }
+      if (ch === '/' && (source[i + 1] === '/' || source[i + 1] === '*')) { out += readComment(); continue; }
+      if (ch === '<' && EXPR_START.has(last) && /[A-Za-z_$>]/.test(source[i + 1] || '')) {
+        out += parseElement();
+        last = 'value';
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let word = '';
+        while (i < n && /[\w$]/.test(source[i])) { word += source[i]; advance(); }
+        out += word;
+        last = KEYWORDS_EXPR.has(word) ? word : 'value';
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let num = '';
+        while (i < n && /[\w.]/.test(source[i])) { num += source[i]; advance(); }
+        out += num; last = 'value'; continue;
+      }
+      const three = source.substr(i, 3), two = source.substr(i, 2);
+      if (three === '...' || three === '===' || three === '!==') { out += three; advance(3); last = three; continue; }
+      if (['=>', '&&', '||', '??', '==', '!=', '<=', '>=', '?.', '++', '--', '+=', '-=', '*=', '/='].includes(two)) {
+        out += two; advance(2); last = (two === '++' || two === '--') ? 'value' : two; continue;
+      }
+      if (ch === '{') depth++;
+      if (ch === '}') depth--;
+      out += ch; advance();
+      last = (ch === ')' || ch === ']') ? 'value' : ch;
+    }
+    if (endBrace) fail('表达式的 } 没有闭合');
+    return out;
+  }
+
+  function skipSpace() { while (i < n && /\s/.test(source[i])) advance(); }
+  function readName(re) {
+    let s = '';
+    while (i < n && re.test(source[i])) { s += source[i]; advance(); }
+    return s;
+  }
+
+  function parseChildren(tag, startLine) {
+    const children = [];
+    while (i < n) {
+      if (source[i] === '<' && source[i + 1] === '/') {
+        advance(2);
+        if (tag === null) {
+          if (source[i] !== '>') fail('Fragment 应该用 </> 闭合');
+          advance();
+          return children;
+        }
+        const close = readName(/[\w$.]/);
+        skipSpace();
+        if (source[i] !== '>') fail('闭合标签 </' + close + ' 没有写完');
+        advance();
+        if (close !== tag) fail('标签不匹配：<' + tag + '> 却用 </' + close + '> 闭合', startLine);
+        return children;
+      }
+      if (source[i] === '<') { children.push(parseElement()); continue; }
+      if (source[i] === '{') {
+        advance();
+        const expr = transformCode(true).trim();
+        if (source[i] !== '}') fail('子节点表达式的 } 没有闭合');
+        advance();
+        const stripped = expr.replace(/\/\*[\s\S]*?\*\//g, '').trim();
+        if (stripped) children.push('(' + expr + ')');
+        continue;
+      }
+      let text = '';
+      while (i < n && source[i] !== '<' && source[i] !== '{') { text += source[i]; advance(); }
+      let cleaned = text.replace(/\s+/g, ' ');
+      if (/^\s*\n/.test(text)) cleaned = cleaned.replace(/^ /, '');
+      if (/\n\s*$/.test(text)) cleaned = cleaned.replace(/ $/, '');
+      if (cleaned) children.push(JSON.stringify(cleaned));
+    }
+    fail(tag ? ('<' + tag + '> 没有闭合标签') : 'Fragment <> 没有闭合', startLine);
+  }
+
+  function parseElement() {
+    const startLine = line;
+    advance(); // <
+    if (source[i] === '>') {
+      advance();
+      const kids = parseChildren(null, startLine);
+      return finish('jsx(Fragment, { children: ' + childCode(kids) + ' })', startLine);
+    }
+    const tag = readName(/[\w$.]/);
+    if (!tag) fail('标签名写错了', startLine);
+    const props = [];
+    while (true) {
+      skipSpace();
+      if (i >= n) fail('<' + tag + '> 没有写完', startLine);
+      if (source[i] === '/' && source[i + 1] === '>') {
+        advance(2);
+        return finish('jsx(' + tag + ', { ' + props.join(', ') + ' })', startLine);
+      }
+      if (source[i] === '>') { advance(); break; }
+      if (source[i] === '{') {
+        advance();
+        const expr = transformCode(true).trim();
+        if (source[i] !== '}') fail('展开属性的 } 没有闭合');
+        advance();
+        if (!expr.startsWith('...')) fail('属性位置的 { } 里要写 {...对象}');
+        props.push(expr);
+        continue;
+      }
+      const name = readName(/[\w$-]/);
+      if (!name) fail('<' + tag + '> 的属性名写错了，附近是「' + source.substr(i, 12) + '」');
+      skipSpace();
+      if (source[i] === '=') {
+        advance(); skipSpace();
+        const q = source[i];
+        if (q === '"' || q === "'") {
+          advance();
+          let val = '';
+          while (i < n && source[i] !== q) { val += source[i]; advance(); }
+          if (i >= n) fail('属性 ' + name + ' 的字符串没有闭合', startLine);
+          advance();
+          props.push(JSON.stringify(name) + ': ' + JSON.stringify(val));
+        } else if (q === '{') {
+          advance();
+          const expr = transformCode(true).trim();
+          if (source[i] !== '}') fail('属性 ' + name + ' 的 } 没有闭合');
+          advance();
+          props.push(JSON.stringify(name) + ': (' + expr + ')');
+        } else {
+          fail('属性 ' + name + ' 的值要用引号或 {表达式}');
+        }
+      } else {
+        props.push(JSON.stringify(name) + ': true');
+      }
+    }
+    const kids = parseChildren(tag, startLine);
+    const all = props.slice();
+    if (kids.length) all.push('children: ' + childCode(kids));
+    return finish('jsx(' + tag + ', { ' + all.join(', ') + ' })', startLine);
+  }
+  function childCode(kids) {
+    return kids.length === 1 ? kids[0] : '[' + kids.join(', ') + ']';
+  }
+  function finish(code, startLine) {
+    /* 补回被 JSX 吃掉的换行，让运行时报错行号大致对得上源码 */
+    return code + '\n'.repeat(Math.max(0, line - startLine));
+  }
+
+  return transformCode(false);
+}
+
+/* ---------------- 主题色板（props 里可用 token 名） ---------------- */
+const LIGHT = { bg:'#fff7ec', card:'#ffffff', ink:'#3d2c22', sub:'#9a7c66', faint:'#c9ae94',
+  accent:'#ff7a45', accent2:'#ffb25e', accentInk:'#ffffff', line:'#f0ddc6',
+  rowHover:'#fff3e2', doneInk:'#b89b80', track:'#ecd9c0', chip:'#fdeeda', shadow:'rgba(150,90,40,0.16)' };
+const DARK = { bg:'#241a14', card:'#32241b', ink:'#f7e8d8', sub:'#c4a487', faint:'#7d6350',
+  accent:'#ff8a54', accent2:'#ffb25e', accentInk:'#2e1a0e', line:'#4a3628',
+  rowHover:'#3d2b20', doneInk:'#8a715c', track:'#4a3628', chip:'#3d2b20', shadow:'rgba(0,0,0,0.35)' };
+function hexRgb(hx) { return [parseInt(hx.slice(1,3),16), parseInt(hx.slice(3,5),16), parseInt(hx.slice(5,7),16)]; }
+function mixColor(a, b, t) {
+  if (!a || !b || a[0] !== '#' || b[0] !== '#') return t < .5 ? a : b;
+  const A = hexRgb(a), B = hexRgb(b);
+  return 'rgb(' + A.map((v, k) => Math.round(v + (B[k] - v) * t)).join(',') + ')';
+}
+
+/* ---------------- 节点展开：组件函数 -> 内置节点树 ---------------- */
+function isSignal(v) { return v && typeof v === 'object' && typeof v.get === 'function' && typeof v.set === 'function'; }
+function resolveValue(v) {
+  if (isSignal(v)) return v.get();
+  return v;
+}
+/* ---------------- props 校验与归一 ----------------
+ * 原则：传错了就当场抛中文错误，指出哪个组件、哪个 prop、收到什么、
+ * 正确写法；绝不静默忽略或按别的样子渲染。v1.0.1 修了数值字符串，
+ * v1.0.2 修未知/拼错 prop、负数尺寸、枚举拼错、布尔字符串，
+ * margin 与 flexShrink 从「校验了但不生效」改成真实现（见布局层）。
+ *
+ * 约定：
+ * - undefined / null / false 对非布尔 prop 视为「不传」，所以条件写法
+ *   background={ok && 'chip'} 可用；布尔 prop 的 false 是真值，
+ *   checked={false} 就是关。Input/Slider 的 value={false} 例外，会报错。
+ * - 数值 prop 传数字（CSS 像素）；纯数字字符串 height="100" 自动转换
+ *   （无歧义），带单位/百分比的字符串报错。布尔字符串 checked="false"
+ *   不转换、直接报错："false" 在 JS 里是 truthy，转不转都有歧义，
+ *   请写 checked={false}。
+ * - margin 可以为负（和 CSS 一样把节点往外拉、与邻居重叠）；
+ *   尺寸/间距类不许负数；Slider 的 min/max/value 可以为负；
+ *   opacity 超出 0~1 不报错，绘制时钳制到 0~1。
+ * - style 只接受对象，里面的键和直接写的 prop 同等校验；
+ *   style 与直接 prop 同名且值不同会报错（别名同理，如 width 与 w）。
+ */
+const MARGIN_PROPS = ['margin', 'marginX', 'marginY', 'marginHorizontal', 'marginVertical',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft'];
+const PADDING_PROPS = ['padding', 'paddingX', 'paddingY', 'paddingHorizontal', 'paddingVertical',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft'];
+const COMMON_PROPS = ['key', 'children', 'style',
+  'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'flex', 'flexGrow', 'flexShrink', 'alignSelf', ...MARGIN_PROPS,
+  'opacity', 'onClick', 'onPointerDown'];
+const CONTAINER_PROPS = [...PADDING_PROPS, 'gap', 'align', 'alignItems', 'justify',
+  'justifyContent', 'background', 'bg', 'radius', 'border', 'borderWidth', 'shadow'];
+const COMPONENT_PROPS = {
+  Column: [...COMMON_PROPS, ...CONTAINER_PROPS],
+  Row: [...COMMON_PROPS, ...CONTAINER_PROPS],
+  View: [...COMMON_PROPS, ...CONTAINER_PROPS],
+  Text: [...COMMON_PROPS, 'size', 'weight', 'color', 'align', 'wrap', 'lineHeight', 'mono', 'strike', 'text'],
+  Button: [...COMMON_PROPS, 'text', 'label', 'variant', 'size', 'padX', 'color', 'background', 'bg', 'radius'],
+  Input: [...COMMON_PROPS, 'value', 'placeholder', 'onInput', 'onChange', 'onSubmit', 'onEnter',
+    'shake', 'size', 'padX', 'color', 'background', 'bg', 'radius'],
+  Switch: [...COMMON_PROPS, 'checked', 'onChange'],
+  Slider: [...COMMON_PROPS, 'min', 'max', 'value', 'step', 'round', 'onChange'],
+  ScrollList: [...COMMON_PROPS, 'items', 'renderItem', 'rowHeight', 'resetScroll',
+    'background', 'bg', 'radius', 'border', 'borderWidth', 'divider'],
+  Image: [...COMMON_PROPS, 'src', 'fit', 'radius', 'background', 'bg'],
+  Spacer: [...COMMON_PROPS],
+  Paw: [...COMMON_PROPS, 'size'],
+  Fragment: ['key', 'children']
+};
+const NUMERIC_PROPS = new Set([
+  'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'gap', 'flex', 'flexGrow', 'flexShrink', 'size', 'lineHeight', 'radius',
+  'borderWidth', 'padX', 'rowHeight', 'opacity', 'min', 'max', 'step', 'shake',
+  ...PADDING_PROPS.slice(1), ...MARGIN_PROPS.slice(1)
+]);
+/* 不许负数的数值 prop（margin 全家、Slider 的 min/max/value、shake、opacity 不在此列） */
+const NON_NEGATIVE_PROPS = new Set([
+  'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'gap', 'flex', 'flexGrow', 'flexShrink', 'radius', 'borderWidth', 'padX',
+  ...PADDING_PROPS.slice(1)
+]);
+/* 必须大于 0 的数值 prop */
+const POSITIVE_PROPS = new Set(['size', 'lineHeight', 'rowHeight', 'step']);
+const BOOLEAN_PROPS = new Set(['checked', 'wrap', 'mono', 'strike', 'shadow', 'divider', 'round']);
+const HANDLER_PROPS = new Set(['onClick', 'onPointerDown', 'onChange', 'onInput',
+  'onSubmit', 'onEnter', 'renderItem']);
+const COLOR_PROPS = new Set(['background', 'bg', 'color']);
+const NUMERIC_EXAMPLES = { opacity: '0.5', flex: '1', flexGrow: '1', flexShrink: '1',
+  size: '16', weight: '700', lineHeight: '24', radius: '12', gap: '12',
+  min: '0', max: '100', step: '1', value: '50', rowHeight: '52', padX: '20', shake: '1' };
+function describeValue(v) {
+  if (typeof v === 'string') return JSON.stringify(v);
+  if (v !== null && typeof v === 'object') return Array.isArray(v) ? '一个数组' : '一个对象';
+  return String(v) + '（' + typeof v + '）';
+}
+function editDistance(a, b) {
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+  }
+  return dp[a.length][b.length];
+}
+function suggestName(name, candidates) {
+  const lower = String(name).toLowerCase();
+  let best = null, bestScore = Infinity;
+  for (const c of candidates) {
+    const score = editDistance(lower, c.toLowerCase());
+    if (score < bestScore) { bestScore = score; best = c; }
+  }
+  return (bestScore <= 2 || (bestScore <= 3 && lower.length >= 7)) ? best : null;
+}
+const PROP_HINTS = {
+  direction: '这个库没有 direction：Column/View 纵向排子节点，Row 横向排；想横向排请嵌一个 <Row>，或直接拿 Row 当盒子用。',
+  flexDirection: '这个库没有 flexDirection：Column/View 纵向排子节点，Row 横向排；想横向排请嵌一个 <Row>，或直接拿 Row 当盒子用。',
+  className: 'canvas 里没有 CSS 类，请用 background / color / padding 等 props 直接写样式。',
+  class: 'canvas 里没有 CSS 类，请用 background / color / padding 等 props 直接写样式。',
+  id: 'canvas 里没有 DOM id，节点靠组件树位置标识，不需要 id。',
+  ref: '不支持 ref；要操作应用本身用 useApp()，要响应点击用 onClick。',
+  position: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
+  top: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
+  left: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
+  right: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
+  bottom: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
+  flexWrap: '不支持 flex-wrap 换行布局；请手动拆成多个 Row/Column。',
+  disabled: '暂不支持 disabled；请用 opacity 表示禁用态，并在 onClick/onChange 里拦截。',
+  href: 'canvas 节点不是链接；跳转请在 onClick 里处理。',
+  onPointerUp: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  onMouseDown: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  onMouseUp: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  onTouchStart: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  onTouchEnd: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  onKeyDown: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  onFocus: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  onBlur: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。'
+};
+function unknownPropError(component, name, fromStyle) {
+  let msg = '未知 prop：<' + component + '>' + (fromStyle ? ' 的 style 里有 ' : ' 的 ')
+    + name + '，这个 prop 不存在，传了也不会生效，所以直接报错。';
+  if (name === 'wrap' && ['Column', 'Row', 'View'].includes(component)) {
+    msg += PROP_HINTS.flexWrap;
+  } else if (name === 'padding' && (component === 'Button' || component === 'Input')) {
+    msg += component + ' 的横向内边距用 padX，纵向尺寸用 height。';
+  } else if (PROP_HINTS[name]) {
+    msg += PROP_HINTS[name];
+  } else {
+    const owners = Object.keys(COMPONENT_PROPS)
+      .filter(c => c !== component && COMPONENT_PROPS[c].includes(name));
+    if (owners.length) {
+      msg += name + ' 是 ' + owners.join(' / ') + ' 的 prop，<' + component + '> 不支持。';
+    } else {
+      const suggestion = suggestName(name, COMPONENT_PROPS[component] || COMMON_PROPS);
+      if (suggestion) msg += '是不是想写 ' + suggestion + '？';
+    }
+  }
+  return new Error(msg);
+}
+function numericProp(component, name, value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const num = Number(value);
+    if (Number.isFinite(num)) return num;
+  }
+  const ex = NUMERIC_EXAMPLES[name] || '100';
+  let msg = '数值 prop 传错了：<' + component + '> 的 ' + name + ' 收到 ' + describeValue(value)
+    + '，这里只接受数字。请写 ' + name + '={' + ex + '}；纯数字字符串 ' + name + '="' + ex
+    + '" 会自动转换，但带单位或百分比的字符串（如 "100%"、"100px"）不支持。';
+  if (name === 'width' || name === 'height' || name === 'w' || name === 'h') {
+    msg += '想占满父元素不要写百分比：交叉轴默认 stretch 占满，主轴用 flex={1} 占剩余空间。';
+  }
+  throw new Error(msg);
+}
+function rangeCheck(component, name, value) {
+  if (POSITIVE_PROPS.has(name) && value <= 0) {
+    throw new Error('数值 prop 必须大于 0：<' + component + '> 的 ' + name + ' 收到 ' + value
+      + '。' + name + ' 是尺寸/步长，写 0 或负数画不出来；不想设置就别传这个 prop。');
+  }
+  if (NON_NEGATIVE_PROPS.has(name) && value < 0) {
+    let extra = '尺寸和间距最小是 0；想把节点往外拉或与邻居重叠，请用可以为负的 margin。';
+    if (name === 'gap') extra = 'gap 最小是 0；想让子节点重叠，请给子节点负 margin。';
+    if (name === 'flex' || name === 'flexGrow' || name === 'flexShrink') {
+      extra = 'flex / flexGrow / flexShrink 是比例，最小是 0。';
+    }
+    throw new Error('数值 prop 不能为负：<' + component + '> 的 ' + name + ' 收到 ' + value + '。' + extra);
+  }
+}
+function boxProp(component, name, value) {
+  /* padding / margin：数字 | [全部] | [上下, 左右] | [上, 左右, 下] |
+   * [上, 右, 下, 左] | {top, right, bottom, left}（和 CSS 简写同序） */
+  if (value === undefined || value === null) return undefined;
+  const one = (label, v) => {
+    const resolved = resolveValue(typeof v === 'function' ? v() : v);
+    if (resolved === undefined || resolved === null || resolved === false) {
+      throw new Error('数值 prop 传错了：<' + component + '> 的 ' + label + ' 收到 '
+        + describeValue(resolved) + '，每一边都要是数字；不想设置 ' + name + ' 就整项别传。');
+    }
+    const num = numericProp(component, label, resolved);
+    if (name === 'padding' && num < 0) {
+      throw new Error('数值 prop 不能为负：<' + component + '> 的 ' + label + ' 收到 ' + num
+        + '。padding 最小是 0；想把节点往外拉或与邻居重叠，请用可以为负的 margin。');
+    }
+    return num;
+  };
+  if (Array.isArray(value)) {
+    if (value.length < 1 || value.length > 4) {
+      throw new Error('数值 prop 传错了：<' + component + '> 的 ' + name + ' 数组收到 '
+        + value.length + ' 个元素，只接受 1~4 个：[全部]、[上下, 左右]、[上, 左右, 下] 或 [上, 右, 下, 左]。');
+    }
+    return value.map((v, idx) => one(name + '[' + idx + ']', v));
+  }
+  if (typeof value === 'object') {
+    const sides = ['top', 'right', 'bottom', 'left'];
+    for (const k of Object.keys(value)) {
+      if (!sides.includes(k)) {
+        const suggestion = suggestName(k, sides);
+        throw new Error('未知 prop：<' + component + '> 的 ' + name + ' 对象里有 ' + k
+          + '，只接受 top / right / bottom / left。' + (suggestion ? '是不是想写 ' + suggestion + '？' : ''));
+      }
+    }
+    const out = {};
+    for (const side of sides) {
+      if (value[side] !== undefined) out[side] = one(name + '.' + side, value[side]);
+    }
+    return out;
+  }
+  return one(name, value);
+}
+function enumProp(component, name, value, legal, aliases) {
+  if (typeof value === 'string') {
+    if (legal.includes(value)) return value;
+    if (aliases && aliases[value] !== undefined) return aliases[value];
+  }
+  const candidates = legal.concat(aliases ? Object.keys(aliases) : []);
+  const suggestion = typeof value === 'string' ? suggestName(value, candidates) : null;
+  throw new Error('枚举 prop 传错了：<' + component + '> 的 ' + name + ' 收到 ' + describeValue(value)
+    + '，只接受 ' + legal.join(' | ')
+    + (aliases ? '（也接受 ' + Object.keys(aliases).join(' / ') + '）' : '') + '。'
+    + (suggestion ? '是不是想写 "' + suggestion + '"？' : ''));
+}
+function booleanProp(component, name, value) {
+  if (typeof value === 'boolean') return value;
+  let msg = '布尔 prop 传错了：<' + component + '> 的 ' + name + ' 收到 ' + describeValue(value)
+    + '，只接受布尔值。请写 ' + name + '={true} 或 ' + name + '={false}';
+  if (typeof value === 'string') {
+    msg += '；字符串 "' + value + '" 不会自动转换——"false" 在 JS 里是 truthy，'
+      + '转不转都有歧义（数值字符串如 height="100" 无歧义，所以那个会转，布尔不会）';
+  }
+  throw new Error(msg + '。');
+}
+function resolveProps(raw, component) {
+  const src = { ...(raw || {}) };
+  let styleKeys = new Set();
+  if (src.style !== undefined && src.style !== null && src.style !== false) {
+    if (typeof src.style !== 'object' || Array.isArray(src.style)) {
+      throw new Error('prop 传错了：<' + component + '> 的 style 收到 ' + describeValue(src.style)
+        + '，只接受对象，如 style={{ width: 100, background: "card" }}；canvas 里没有 CSS 字符串样式。');
+    }
+    styleKeys = new Set(Object.keys(src.style));
+    if (styleKeys.has('style')) {
+      throw new Error('prop 传错了：<' + component + '> 的 style 里不能再嵌 style，请把里面的键直接写在外层 style 里。');
+    }
+    Object.assign(src, src.style);
+  }
+  delete src.style;
+  /* 未知/拼错 prop 先于值解析检查：否则 onPointerUp={() => {}} 这类
+   * 函数值会被当普通函数 prop 调用掉、widht={undefined} 会被当不传删掉，
+   * 都绕过白名单静默消失 */
+  const known = COMPONENT_PROPS[component] || COMMON_PROPS;
+  for (const k of Object.keys(src)) {
+    if (!known.includes(k)) throw unknownPropError(component, k, styleKeys.has(k));
+  }
+  const props = {};
+  for (const k in src) {
+    let v = src[k];
+    if (typeof v === 'function' && !HANDLER_PROPS.has(k)) v = v();
+    props[k] = resolveValue(v);
+  }
+  /* style 与直接 prop 同名且值不同：不猜谁赢，直接报错 */
+  for (const k of styleKeys) {
+    if (raw && k in raw && raw[k] !== undefined && raw[k] !== null && raw[k] !== false) {
+      let direct = raw[k];
+      if (typeof direct === 'function' && !HANDLER_PROPS.has(k)) direct = direct();
+      direct = resolveValue(direct);
+      if (!Object.is(direct, props[k])) {
+        throw new Error('prop 冲突：<' + component + '> 同时传了 ' + k + '=' + describeValue(direct)
+          + ' 和 style 里的 ' + k + '=' + describeValue(props[k]) + '，请只留一个。');
+      }
+    }
+  }
+  /* undefined / null / false（非布尔 prop）视为不传 */
+  for (const k of Object.keys(props)) {
+    const v = props[k];
+    if (v === undefined || v === null) delete props[k];
+    else if (v === false && !BOOLEAN_PROPS.has(k) && k !== 'border' && k !== 'value') delete props[k];
+  }
+  /* 数值转换 + 范围校验 */
+  for (const k of Object.keys(props)) {
+    if (k === 'padding' || k === 'margin') props[k] = boxProp(component, k, props[k]);
+    else if (k === 'weight') {
+      if (!['normal', 'bold', 'bolder', 'lighter'].includes(props[k])) {
+        props[k] = numericProp(component, k, props[k]);
+        if (props[k] < 1 || props[k] > 1000) {
+          throw new Error('数值 prop 超出范围：<' + component + '> 的 weight 收到 ' + props[k]
+            + '，字重只接受 1~1000 的数字或 normal / bold / bolder / lighter。');
+        }
+      }
+    }
+    else if (NUMERIC_PROPS.has(k) || (k === 'value' && component === 'Slider')) {
+      props[k] = numericProp(component, k, props[k]);
+      rangeCheck(component, k, props[k]);
+    }
+    else continue;
+    if (props[k] === undefined) delete props[k];
+  }
+  /* min/max 成对校验：写反了不静默钳制 */
+  for (const [lo, hi] of [['minWidth', 'maxWidth'], ['minHeight', 'maxHeight'],
+      ...(component === 'Slider' ? [['min', 'max']] : [])]) {
+    if (props[lo] !== undefined && props[hi] !== undefined && props[lo] > props[hi]) {
+      throw new Error('数值 prop 写反了：<' + component + '> 的 ' + lo + '={' + props[lo]
+        + '} 大于 ' + hi + '={' + props[hi] + '}，请把两个值换过来或改对。');
+    }
+  }
+  /* 枚举校验 + 别名归一（flex-start -> start 等） */
+  const ALIGN_VALUES = ['start', 'center', 'end', 'stretch'];
+  const ALIGN_ALIASES = { 'flex-start': 'start', 'flex-end': 'end' };
+  if (props.alignSelf !== undefined) {
+    props.alignSelf = enumProp(component, 'alignSelf', props.alignSelf, ALIGN_VALUES, ALIGN_ALIASES);
+  }
+  if (component === 'Text') {
+    if (props.align !== undefined) {
+      props.align = enumProp(component, 'align', props.align,
+        ['left', 'center', 'right'], { start: 'left', end: 'right' });
+    }
+  } else {
+    if (props.align !== undefined) {
+      props.align = enumProp(component, 'align', props.align, ALIGN_VALUES, ALIGN_ALIASES);
+    }
+    if (props.alignItems !== undefined) {
+      props.alignItems = enumProp(component, 'alignItems', props.alignItems, ALIGN_VALUES, ALIGN_ALIASES);
+    }
+  }
+  const JUSTIFY_VALUES = ['start', 'center', 'end', 'space-between', 'space-around', 'space-evenly'];
+  if (props.justify !== undefined) {
+    props.justify = enumProp(component, 'justify', props.justify, JUSTIFY_VALUES, ALIGN_ALIASES);
+  }
+  if (props.justifyContent !== undefined) {
+    props.justifyContent = enumProp(component, 'justifyContent', props.justifyContent,
+      JUSTIFY_VALUES, ALIGN_ALIASES);
+  }
+  if (props.variant !== undefined) {
+    props.variant = enumProp(component, 'variant', props.variant, ['primary', 'ghost']);
+  }
+  if (props.fit !== undefined) {
+    props.fit = enumProp(component, 'fit', props.fit, ['cover', 'contain', 'fill']);
+  }
+  /* 布尔校验（checked="false" 这类字符串在这里被拦下） */
+  for (const k of Object.keys(props)) {
+    if (BOOLEAN_PROPS.has(k)) props[k] = booleanProp(component, k, props[k]);
+  }
+  if (props.border !== undefined && typeof props.border !== 'boolean') {
+    if (typeof props.border !== 'string' || props.border === '') {
+      throw new Error('prop 传错了：<' + component + '> 的 border 收到 ' + describeValue(props.border)
+        + '，只接受布尔值（border / border={false}）或颜色字符串（border="line"）。');
+    }
+  }
+  /* 事件处理函数必须是函数 */
+  for (const k of Object.keys(props)) {
+    if (HANDLER_PROPS.has(k) && typeof props[k] !== 'function') {
+      throw new Error('prop 传错了：<' + component + '> 的 ' + k + ' 收到 ' + describeValue(props[k])
+        + '，事件处理必须传函数，如 ' + k + '={() => { /* ... */ }}。');
+    }
+  }
+  /* 颜色必须是字符串（主题 token 或 CSS 颜色） */
+  for (const k of Object.keys(props)) {
+    if (COLOR_PROPS.has(k) && (typeof props[k] !== 'string' || props[k] === '')) {
+      throw new Error('prop 传错了：<' + component + '> 的 ' + k + ' 收到 ' + describeValue(props[k])
+        + '，颜色只接受字符串（主题 token 如 "accent"，或 CSS 颜色如 "#ff7a45"）；'
+        + '不想设置颜色请传 undefined，不要传空字符串。');
+    }
+  }
+  /* 文本类 prop */
+  for (const k of ['text', 'label', 'placeholder']) {
+    if (props[k] !== undefined) {
+      if (typeof props[k] === 'number') props[k] = String(props[k]);
+      else if (typeof props[k] !== 'string') {
+        throw new Error('prop 传错了：<' + component + '> 的 ' + k + ' 收到 ' + describeValue(props[k])
+          + '，只接受字符串。');
+      }
+    }
+  }
+  if (component === 'Input' && props.value !== undefined) {
+    if (typeof props.value === 'number') props.value = String(props.value);
+    else if (typeof props.value !== 'string') {
+      throw new Error('prop 传错了：<Input> 的 value 收到 ' + describeValue(props.value)
+        + '，只接受字符串。受控写法 value={draft.get()}；不想受控就别传 value，用内部状态。');
+    }
+  }
+  if (props.src !== undefined && (typeof props.src !== 'string' || props.src === '')) {
+    throw new Error('prop 传错了：<Image> 的 src 收到 ' + describeValue(props.src)
+      + '，只接受非空的图片地址字符串。');
+  }
+  if (props.items !== undefined && !Array.isArray(props.items)) {
+    throw new Error('prop 传错了：<ScrollList> 的 items 收到 ' + describeValue(props.items)
+      + '，只接受数组，如 items={todos.get()}。');
+  }
+  /* 别名冲突：width 与 w 同时传且值不同，不猜谁赢 */
+  const ALIAS_PAIRS = [['width', 'w'], ['height', 'h'], ['flex', 'flexGrow'],
+    ['background', 'bg'], ['justify', 'justifyContent'],
+    ['paddingX', 'paddingHorizontal'], ['paddingY', 'paddingVertical'],
+    ['marginX', 'marginHorizontal'], ['marginY', 'marginVertical']];
+  if (component !== 'Text') ALIAS_PAIRS.push(['align', 'alignItems']);
+  for (const [a, b] of ALIAS_PAIRS) {
+    if (props[a] !== undefined && props[b] !== undefined && !Object.is(props[a], props[b])) {
+      throw new Error('prop 冲突：<' + component + '> 同时传了 ' + a + '=' + describeValue(props[a])
+        + ' 和 ' + b + '=' + describeValue(props[b]) + '，两者是同一个 prop 的别名，请只留一个。');
+    }
+  }
+  /* 别名归一 */
+  if (props.flex !== undefined && props.flexGrow === undefined) props.flexGrow = props.flex;
+  if (component !== 'Text' && props.align !== undefined && props.alignItems === undefined) {
+    props.alignItems = props.align;
+  }
+  if (props.justify !== undefined && props.justifyContent === undefined) props.justifyContent = props.justify;
+  if (props.background !== undefined && props.bg === undefined) props.bg = props.background;
+  if (props.width !== undefined && props.w === undefined) props.w = props.width;
+  if (props.height !== undefined && props.h === undefined) props.h = props.height;
+  return props;
+}
+function textOf(children) {
+  const parts = [];
+  (function walk(c) {
+    if (c === null || c === undefined || c === false || c === true) return;
+    if (Array.isArray(c)) { c.forEach(walk); return; }
+    if (typeof c === 'function') { walk(c()); return; }
+    if (isSignal(c)) { walk(c.get()); return; }
+    parts.push(String(c));
+  })(children);
+  return parts.join('');
+}
+
+function hasMeaningfulChildren(children) {
+  if (children === null || children === undefined || children === false
+      || children === true || children === '') return false;
+  if (Array.isArray(children)) return children.some(hasMeaningfulChildren);
+  if (typeof children === 'function') return hasMeaningfulChildren(children());
+  if (isSignal(children)) return hasMeaningfulChildren(children.get());
+  return true;
+}
+function assertTextChildren(component, children) {
+  const walk = (c) => {
+    if (c === null || c === undefined || c === false || c === true) return;
+    if (Array.isArray(c)) { c.forEach(walk); return; }
+    if (typeof c === 'function') { walk(c()); return; }
+    if (isSignal(c)) { walk(c.get()); return; }
+    if (typeof c === 'string' || typeof c === 'number') return;
+    throw new Error('子节点传错了：<' + component + '> 的子节点只能是文字/数字/表达式，收到一个元素。'
+      + component + ' 里面不能嵌组件；想排版请用 View/Column/Row 包在外面。');
+  };
+  walk(children);
+}
+const NO_CHILDREN_HINTS = {
+  Input: '输入框的文字用 value + onInput，提示文字用 placeholder。',
+  Switch: '开关状态用 checked + onChange，旁边的说明文字请另放一个 <Text>。',
+  Slider: '滑杆的值用 value + onChange，旁边的说明文字请另放一个 <Text>。',
+  Image: '图片地址用 src。',
+  Spacer: '占位大小用 width/height 或 flex。',
+  Paw: '爪子大小用 size。'
+};
+
+function expand(app, vnode, path) {
+  if (vnode === null || vnode === undefined || vnode === false || vnode === true) return null;
+  if (typeof vnode === 'string' || typeof vnode === 'number') {
+    return makeNode(app, 'Text', { text: String(vnode) }, [], path, undefined);
+  }
+  if (Array.isArray(vnode)) {
+    const kids = [];
+    vnode.forEach((c, idx) => { const e = expand(app, c, path + '/' + idx); if (e) kids.push(e); });
+    return makeNode(app, 'Fragment', {}, kids, path, undefined);
+  }
+  if (typeof vnode === 'function') vnode = jsx(vnode, {});
+  const type = vnode.type;
+  if (type === Fragment) {
+    for (const k of Object.keys(vnode.props || {})) {
+      const v = vnode.props[k];
+      if (k !== 'key' && v !== undefined && v !== null && v !== false) {
+        throw new Error('未知 prop：<> Fragment 的 ' + k + ' 不存在，Fragment 只用来分组、'
+          + '不能带样式或布局 prop；需要盒子请用 <View> / <Column> / <Row>。');
+      }
+    }
+    const kids = expandChildren(app, vnode.children, path);
+    return makeNode(app, 'Fragment', {}, kids, path, vnode.key);
+  }
+  if (typeof type === 'function' && !type._builtin) {
+    const hookKey = path + '|' + (type.name || 'component') + '|' + (vnode.key ?? '');
+    if (!app.hookStore.has(hookKey)) app.hookStore.set(hookKey, []);
+    const prevCtx = hookCtx;
+    hookCtx = { slots: app.hookStore.get(hookKey), index: 0, app };
+    let result;
+    try {
+      result = type({ ...(vnode.props || {}), children: vnode.children });
+    } finally { hookCtx = prevCtx; }
+    return expand(app, result, path + '/c');
+  }
+  let name = null;
+  if (typeof type === 'function' && type._builtin) name = type._builtin;
+  else if (typeof type === 'string') name = BUILTINS[type] ? type : LOWERCASE_ALIASES[type.toLowerCase()];
+  if (!name) throw new Error('未知组件 <' + String(type && type.name || type) + '>，内置组件有：' + Object.keys(BUILTINS).join(' / ') + '，自定义组件请用大写开头的函数');
+  const props = resolveProps(vnode.props, name);
+  let children = [];
+  if (name === 'Text' || name === 'Button') {
+    assertTextChildren(name, vnode.children);
+    if (props.text !== undefined && props.label !== undefined) {
+      throw new Error('prop 冲突：<Button> 同时传了 text 和 label，两者都是按钮文字，请只留一个。');
+    }
+    if ((props.text !== undefined || props.label !== undefined)
+        && hasMeaningfulChildren(vnode.children)) {
+      throw new Error('prop 冲突：<' + name + '> 同时传了 '
+        + (props.label !== undefined ? 'label' : 'text')
+        + ' 和子节点文字，两者只会显示一个，请只留一个。');
+    }
+    props.text = props.text !== undefined ? props.text : textOf(vnode.children);
+    if (name === 'Button' && props.label !== undefined) props.text = props.label;
+  } else if (name === 'ScrollList') {
+    const items = props.items || [];
+    const renderItem = props.renderItem;
+    if (renderItem && hasMeaningfulChildren(vnode.children)) {
+      throw new Error('子节点传错了：<ScrollList> 同时传了 renderItem 和子节点，子节点不会显示。'
+        + '用 items + renderItem 渲染行，或者去掉 renderItem 直接写子节点，二选一。');
+    }
+    if (!renderItem && items.length) {
+      throw new Error('prop 缺失：<ScrollList> 传了 items（' + items.length
+        + ' 条）就必须传 renderItem={(item, index) => ...}，否则行画不出来。');
+    }
+    children = items.map((item, idx) => {
+      const rowVNode = renderItem ? renderItem(item, idx) : null;
+      const rowKey = rowVNode && rowVNode.key !== undefined ? rowVNode.key
+        : (item && typeof item === 'object' && item.id !== undefined ? item.id : idx);
+      return expand(app, rowVNode, path + '/row/' + rowKey);
+    }).filter(Boolean);
+    if (!renderItem) children = expandChildren(app, vnode.children, path);
+    for (const row of children) {
+      for (const k of ['flex', 'flexGrow', 'flexShrink', 'alignSelf']) {
+        if (row.props[k] !== undefined) {
+          throw new Error('prop 不生效：<ScrollList> 的行占满整行宽高，行上的 ' + k
+            + ' 不会生效，所以直接报错。行高用 ScrollList 的 rowHeight，'
+            + '行内排版在行组件内部用 Row/Column，行与槽位的间距用行上的 margin。');
+        }
+      }
+    }
+  } else if (NO_CHILDREN_HINTS[name]) {
+    if (hasMeaningfulChildren(vnode.children)) {
+      throw new Error('子节点传错了：<' + name + '> 不接受子节点，传了也不会显示。'
+        + NO_CHILDREN_HINTS[name]);
+    }
+  } else {
+    children = expandChildren(app, vnode.children, path);
+  }
+  const node = makeNode(app, name, props, children, path, vnode.key);
+  if (name === 'Switch') app._switches.push(node);
+  if (name === 'ScrollList') {
+    app._lists.push(node);
+    if (props.resetScroll !== undefined) {
+      if (node.state.lastResetScroll !== undefined && node.state.lastResetScroll !== props.resetScroll) {
+        node.state.scrollY = 0;
+        node.state.scrollVel = 0;
+      }
+      node.state.lastResetScroll = props.resetScroll;
+    }
+  }
+  if (name === 'Input' && props.shake !== undefined) {
+    if (node.state.lastShake !== undefined && node.state.lastShake !== props.shake) {
+      node.state.shakeUntil = performance.now() + 420;
+    }
+    node.state.lastShake = props.shake;
+  }
+  return node;
+}
+function expandChildren(app, children, path) {
+  const list = Array.isArray(children) ? children : [children];
+  const out = [];
+  list.forEach((c, idx) => {
+    if (Array.isArray(c)) {
+      c.forEach((cc, j) => { const e = expand(app, cc, path + '/' + idx + '.' + j); if (e) out.push(e); });
+    } else {
+      const e = expand(app, c, path + '/' + idx);
+      if (e) out.push(e);
+    }
+  });
+  return out;
+}
+function makeNode(app, type, props, children, path, key) {
+  const stateKey = path + '|' + type + '|' + (key ?? '');
+  if (!app.stateStore.has(stateKey)) app.stateStore.set(stateKey, {});
+  return { type, props, children, path, key, state: app.stateStore.get(stateKey),
+           rect: { x: 0, y: 0, w: 0, h: 0 }, _cache: new Map() };
+}
+
+/* ---------------- 布局：简化 Flexbox ----------------
+ * margin 是真实现的外边距：占空间但不画背景、不响应点击（命中测试
+ * 只看 border-box 的 rect）。主轴上 margin 与 gap 叠加、相邻 margin
+ * 不折叠（和 CSS 不同）；交叉轴 stretch 时子节点尺寸 = 父内容区
+ * 减去自己的交叉轴 margin；center/end 按含 margin 的外框对齐。
+ * flexShrink 默认 0（和 CSS 默认 1 不同，保持旧版「不传不压缩、
+ * 溢出照旧」的语义）；传了才在主轴空间不足时按
+ * flexShrink × 基础尺寸 的比例压缩（CSS 同款），下限是
+ * minWidth/minHeight（没传则 0），某行压到下限后剩余缺口
+ * 再分配给还能压的兄弟节点。
+ */
+function box4(p, name) {
+  /* name 打底，nameX/Y（或 Horizontal/Vertical）覆盖，单边优先级最高。
+   * 数组简写与 CSS 同序：[全部] / [上下, 左右] / [上, 左右, 下] / [上, 右, 下, 左] */
+  let t = 0, r = 0, b = 0, l = 0;
+  const v = p[name];
+  if (typeof v === 'number') { t = r = b = l = v; }
+  else if (Array.isArray(v)) {
+    if (v.length === 1) { t = r = b = l = v[0]; }
+    else if (v.length === 2) { t = b = v[0]; r = l = v[1]; }
+    else if (v.length === 3) { t = v[0]; r = l = v[1]; b = v[2]; }
+    else { t = v[0]; r = v[1]; b = v[2]; l = v[3]; }
+  }
+  else if (v) { t = v.top || 0; r = v.right || 0; b = v.bottom || 0; l = v.left || 0; }
+  const px = p[name + 'X'] ?? p[name + 'Horizontal'];
+  const py = p[name + 'Y'] ?? p[name + 'Vertical'];
+  if (px !== undefined) l = r = px;
+  if (py !== undefined) t = b = py;
+  if (p[name + 'Top'] !== undefined) t = p[name + 'Top'];
+  if (p[name + 'Right'] !== undefined) r = p[name + 'Right'];
+  if (p[name + 'Bottom'] !== undefined) b = p[name + 'Bottom'];
+  if (p[name + 'Left'] !== undefined) l = p[name + 'Left'];
+  return { t, r, b, l };
+}
+function pad4(p) { return box4(p, 'padding'); }
+function margin4(p) { return box4(p, 'margin'); }
+function clampSize(v, min, max) {
+  if (max !== undefined) v = Math.min(v, max);
+  if (min !== undefined) v = Math.max(v, min);
+  return v;
+}
+function fontOf(p) {
+  return (p.weight || 400) + ' ' + (p.size || 15) + 'px ' + (p.mono ? MONO : FONT);
+}
+function wrapLines(app, text, p, maxW) {
+  const ctx = app.ctx;
+  ctx.font = fontOf(p);
+  if (!p.wrap || !isFinite(maxW)) return String(text).split('\n');
+  const lines = [];
+  for (const para of String(text).split('\n')) {
+    let line = '';
+    for (const ch of para) {
+      if (ctx.measureText(line + ch).width > maxW && line) { lines.push(line); line = ch; }
+      else line += ch;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+function ellipsize(app, text, p, maxW) {
+  const ctx = app.ctx;
+  ctx.font = fontOf(p);
+  text = String(text);
+  if (maxW <= 0) return '';
+  if (ctx.measureText(text).width <= maxW) return text;
+  let lo = 0, hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (ctx.measureText(text.slice(0, mid) + '…').width <= maxW) lo = mid; else hi = mid - 1;
+  }
+  return text.slice(0, lo) + '…';
+}
+
+function measure(app, node, availW, availH) {
+  const key = availW + '|' + availH;
+  if (node._cache.has(key)) return node._cache.get(key);
+  const p = node.props, ctx = app.ctx;
+  let size;
+  switch (node.type) {
+    case 'Text': {
+      const lines = wrapLines(app, p.text ?? '', p, availW);
+      ctx.font = fontOf(p);
+      const w = Math.max(0, ...lines.map(l => ctx.measureText(l).width));
+      node._lines = lines;
+      size = { w: Math.ceil(w), h: lines.length * (p.lineHeight ?? Math.round((p.size || 15) * 1.45)) };
+      break;
+    }
+    case 'Button': {
+      ctx.font = fontOf({ size: p.size || 15, weight: 600 });
+      size = { w: Math.ceil(ctx.measureText(p.text || '').width) + (p.padX ?? 20) * 2, h: p.h ?? 46 };
+      break;
+    }
+    case 'Input': size = { w: isFinite(availW) ? Math.max(0, availW) : 220, h: p.h ?? 48 }; break;
+    case 'Switch': size = { w: 54, h: 32 }; break;
+    case 'Slider': size = { w: isFinite(availW) ? Math.max(0, availW) : 180, h: 34 }; break;
+    case 'Paw': size = { w: p.size || 44, h: p.size || 44 }; break;
+    case 'Spacer': size = { w: p.w || 0, h: p.h || 0 }; break;
+    case 'Image': size = { w: p.w ?? 120, h: p.h ?? 90 }; break;
+    case 'ScrollList':
+      size = { w: isFinite(availW) ? Math.max(0, availW) : 300,
+               h: p.h ?? (isFinite(availH) ? Math.max(0, availH) : 240) };
+      break;
+    default: { /* Column / Row / View / Fragment */
+      const isRow = node.type === 'Row';
+      const pad = pad4(p), gap = p.gap || 0;
+      const innerW = isFinite(availW) ? Math.max(0, availW - pad.l - pad.r) : Infinity;
+      const innerH = isFinite(availH) ? Math.max(0, availH - pad.t - pad.b) : Infinity;
+      let main = 0, cross = 0;
+      for (const child of node.children) {
+        const m = margin4(child.props);
+        const cs = measure(app, child,
+          isRow ? Infinity : (isFinite(innerW) ? Math.max(0, innerW - m.l - m.r) : Infinity),
+          isRow ? (isFinite(innerH) ? Math.max(0, innerH - m.t - m.b) : Infinity) : Infinity);
+        main += isRow ? cs.w + m.l + m.r : cs.h + m.t + m.b;
+        cross = Math.max(cross, isRow ? cs.h + m.t + m.b : cs.w + m.l + m.r);
+      }
+      if (node.children.length > 1) main += gap * (node.children.length - 1);
+      size = isRow
+        ? { w: main + pad.l + pad.r, h: cross + pad.t + pad.b }
+        : { w: cross + pad.l + pad.r, h: main + pad.t + pad.b };
+      break;
+    }
+  }
+  if (p.w !== undefined && node.type !== 'Spacer') size.w = p.w;
+  if (p.h !== undefined) size.h = p.h;
+  size.w = clampSize(size.w, p.minWidth, p.maxWidth);
+  size.h = clampSize(size.h, p.minHeight, p.maxHeight);
+  size.w = Math.max(0, size.w);
+  size.h = Math.max(0, size.h);
+  node._cache.set(key, size);
+  return size;
+}
+
+function layout(app, node, x, y, w, h) {
+  node.rect = { x, y, w, h };
+  const p = node.props;
+  if (node.type === 'Text') {
+    node._lines = wrapLines(app, p.text ?? '', p, w);
+    return;
+  }
+  if (!['Column', 'Row', 'View', 'Fragment'].includes(node.type)) return;
+  const isRow = node.type === 'Row';
+  const pad = pad4(p), gap = p.gap || 0;
+  const innerX = x + pad.l, innerY = y + pad.t;
+  const innerW = Math.max(0, w - pad.l - pad.r), innerH = Math.max(0, h - pad.t - pad.b);
+  const innerMain = isRow ? innerW : innerH;
+  const innerCross = isRow ? innerH : innerW;
+  const kids = node.children.map(child => {
+    const m = margin4(child.props);
+    const nat = measure(app, child,
+      isRow ? Infinity : Math.max(0, innerW - m.l - m.r),
+      isRow ? Math.max(0, innerH - m.t - m.b) : Infinity);
+    return {
+      child, m, nat,
+      grow: child.props.flexGrow || 0,
+      shrink: child.props.flexShrink || 0,
+      baseMain: isRow ? nat.w : nat.h,
+      mainMargin: isRow ? m.l + m.r : m.t + m.b,
+      mainMarginStart: isRow ? m.l : m.t,
+      crossMargin: isRow ? m.t + m.b : m.l + m.r,
+      crossMarginStart: isRow ? m.t : m.l
+    };
+  });
+  const totalGrow = kids.reduce((s, k) => s + k.grow, 0);
+  const naturalMain = kids.reduce((s, k) => s + k.baseMain + k.mainMargin, 0)
+    + gap * Math.max(0, kids.length - 1);
+  const free = innerMain - naturalMain;
+  const mainSizes = kids.map(k => k.baseMain);
+  if (free > 0 && totalGrow > 0) {
+    kids.forEach((k, idx) => {
+      if (k.grow > 0) mainSizes[idx] = k.baseMain + free * (k.grow / totalGrow);
+    });
+  } else if (free < 0) {
+    /* flexShrink：按 shrink × 基础尺寸比例压缩，min 尺寸为下限，
+     * 压到下限的节点退出后，剩余缺口再分配给还能压的节点 */
+    const floors = kids.map(k => (isRow ? k.child.props.minWidth : k.child.props.minHeight) ?? 0);
+    let deficit = -free;
+    while (deficit > 0.001) {
+      const active = kids.map((k, idx) => idx)
+        .filter(idx => kids[idx].shrink > 0 && mainSizes[idx] > floors[idx] + 0.001);
+      if (!active.length) break;
+      const scaledSum = active.reduce((s, idx) => s + kids[idx].shrink * kids[idx].baseMain, 0);
+      if (scaledSum <= 0) break;
+      let consumed = 0;
+      for (const idx of active) {
+        const want = deficit * (kids[idx].shrink * kids[idx].baseMain) / scaledSum;
+        const actual = Math.min(want, mainSizes[idx] - floors[idx]);
+        mainSizes[idx] -= actual;
+        consumed += actual;
+      }
+      if (consumed <= 0.001) break;
+      deficit -= consumed;
+    }
+  }
+  let cursor = 0, extraGap = 0;
+  if (totalGrow === 0 && free > 0) {
+    const jc = p.justifyContent;
+    if (jc === 'center') cursor = free / 2;
+    else if (jc === 'end') cursor = free;
+    else if (jc === 'space-between' && kids.length > 1) extraGap = free / (kids.length - 1);
+    else if (jc === 'space-around' && kids.length) { extraGap = free / kids.length; cursor = extraGap / 2; }
+    else if (jc === 'space-evenly' && kids.length) { extraGap = free / (kids.length + 1); cursor = extraGap; }
+  }
+  kids.forEach((k, idx) => {
+    let mainSize = mainSizes[idx];
+    let crossSize = isRow ? k.nat.h : k.nat.w;
+    const align = k.child.props.alignSelf || p.alignItems || 'stretch';
+    const crossExplicit = isRow ? k.child.props.h !== undefined : k.child.props.w !== undefined;
+    if (align === 'stretch' && !crossExplicit) crossSize = innerCross - k.crossMargin;
+    if (isRow) {
+      mainSize = clampSize(mainSize, k.child.props.minWidth, k.child.props.maxWidth);
+      crossSize = clampSize(crossSize, k.child.props.minHeight, k.child.props.maxHeight);
+    } else {
+      mainSize = clampSize(mainSize, k.child.props.minHeight, k.child.props.maxHeight);
+      crossSize = clampSize(crossSize, k.child.props.minWidth, k.child.props.maxWidth);
+    }
+    mainSize = Math.max(0, mainSize);
+    crossSize = Math.max(0, crossSize);
+    const outerCross = crossSize + k.crossMargin;
+    let crossPos = k.crossMarginStart;
+    if (align === 'center') crossPos = (innerCross - outerCross) / 2 + k.crossMarginStart;
+    else if (align === 'end') crossPos = innerCross - outerCross + k.crossMarginStart;
+    const mainPos = cursor + k.mainMarginStart;
+    if (isRow) layout(app, k.child, innerX + mainPos, innerY + crossPos, mainSize, crossSize);
+    else layout(app, k.child, innerX + crossPos, innerY + mainPos, crossSize, mainSize);
+    cursor += mainSize + k.mainMargin + gap + extraGap;
+  });
+}
+
+/* ---------------- 绘制 ---------------- */
+const imageCache = new Map();
+const liveApps = new Set();
+function loadImage(src) {
+  if (!imageCache.has(src)) {
+    const entry = { img: null, loaded: false };
+    if (typeof Image !== 'undefined' && typeof document !== 'undefined') {
+      const img = new document.defaultView.Image();
+      img.onload = () => { entry.loaded = true; liveApps.forEach(a => a.repaint()); };
+      img.src = src;
+      entry.img = img;
+    }
+    imageCache.set(src, entry);
+  }
+  return imageCache.get(src);
+}
+
+function rr(ctx, x, y, w, h, r) {
+  r = Math.max(0, Math.min(r || 0, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function colorOf(app, v, fallback) {
+  if (v === undefined || v === null) return fallback;
+  if (typeof v === 'string' && app.palette[v]) return app.palette[v];
+  return v;
+}
+
+function paint(app, node) {
+  const ctx = app.ctx, C = app.palette, p = node.props, r = node.rect;
+  const alpha = p.opacity;
+  if (alpha !== undefined) {
+    ctx.save();
+    ctx.globalAlpha *= Math.max(0, Math.min(1, alpha));
+  }
+  switch (node.type) {
+    case 'Column': case 'Row': case 'View': case 'Fragment': {
+      if (p.bg !== undefined) {
+        if (p.shadow) { ctx.save(); ctx.shadowColor = C.shadow; ctx.shadowBlur = 18; ctx.shadowOffsetY = 6; }
+        rr(ctx, r.x, r.y, r.w, r.h, p.radius || 0);
+        ctx.fillStyle = colorOf(app, p.bg, C.card);
+        ctx.fill();
+        if (p.shadow) ctx.restore();
+      }
+      if (p.border && p.borderWidth !== 0) {
+        rr(ctx, r.x + .5, r.y + .5, r.w - 1, r.h - 1, p.radius || 0);
+        ctx.strokeStyle = colorOf(app, p.border === true ? 'line' : p.border, C.line);
+        ctx.lineWidth = p.borderWidth ?? 1;
+        ctx.stroke();
+        ctx.lineWidth = 1;
+      }
+      node.children.forEach(c => paint(app, c));
+      break;
+    }
+    case 'Text': {
+      ctx.font = fontOf(p);
+      ctx.fillStyle = colorOf(app, p.color, C.ink);
+      ctx.textBaseline = 'middle';
+      const lh = p.lineHeight || Math.round((p.size || 15) * 1.45);
+      const lines = node._lines || [String(p.text ?? '')];
+      lines.forEach((raw, idx) => {
+        const line = (!p.wrap && ctx.measureText(raw).width > r.w) ? ellipsize(app, raw, p, r.w) : raw;
+        let tx = r.x;
+        const tw = ctx.measureText(line).width;
+        if (p.align === 'center') tx = r.x + (r.w - tw) / 2;
+        else if (p.align === 'right' || p.align === 'end') tx = r.x + r.w - tw;
+        ctx.fillText(line, tx, r.y + lh * idx + lh / 2);
+        if (p.strike) {
+          ctx.strokeStyle = colorOf(app, p.color, C.ink);
+          ctx.beginPath();
+          ctx.moveTo(tx, r.y + lh * idx + lh / 2);
+          ctx.lineTo(tx + tw, r.y + lh * idx + lh / 2);
+          ctx.stroke();
+        }
+      });
+      break;
+    }
+    case 'Paw': {
+      const cx = r.x + r.w / 2, cy = r.y + r.h / 2, s = Math.min(r.w, r.h);
+      const g = ctx.createLinearGradient(r.x, r.y, r.x + s, r.y + s);
+      g.addColorStop(0, C.accent2); g.addColorStop(1, C.accent);
+      rr(ctx, r.x, r.y, r.w, r.h, s * 0.32); ctx.fillStyle = g; ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.beginPath(); ctx.ellipse(cx, cy + s * 0.13, s * 0.17, s * 0.135, 0, 0, Math.PI * 2); ctx.fill();
+      [[-0.24,-0.08],[-0.085,-0.20],[0.085,-0.20],[0.24,-0.08]].forEach(([dx, dy]) => {
+        ctx.beginPath();
+        ctx.ellipse(cx + dx * s, cy + dy * s, s * 0.075, s * 0.10, dx * 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      break;
+    }
+    case 'Button': {
+      const pressed = app.ui.pressedPath === node.path;
+      const hover = app.ui.hoverPath === node.path;
+      ctx.save();
+      if (pressed) {
+        ctx.translate(r.x + r.w / 2, r.y + r.h / 2); ctx.scale(0.96, 0.96);
+        ctx.translate(-(r.x + r.w / 2), -(r.y + r.h / 2));
+      }
+      const ghost = p.variant === 'ghost';
+      const radius = p.radius !== undefined ? p.radius : r.h / 2;
+      if (!ghost) {
+        const base = colorOf(app, p.background || p.bg, C.accent);
+        if (p.background || p.bg) {
+          rr(ctx, r.x, r.y, r.w, r.h, radius); ctx.fillStyle = base; ctx.fill();
+        } else {
+          const g = ctx.createLinearGradient(r.x, r.y, r.x, r.y + r.h);
+          g.addColorStop(0, hover ? C.accent2 : C.accent); g.addColorStop(1, C.accent);
+          ctx.save(); ctx.shadowColor = C.shadow; ctx.shadowBlur = pressed ? 4 : 12; ctx.shadowOffsetY = pressed ? 2 : 5;
+          rr(ctx, r.x, r.y, r.w, r.h, radius); ctx.fillStyle = g; ctx.fill(); ctx.restore();
+        }
+      } else {
+        rr(ctx, r.x, r.y, r.w, r.h, radius);
+        ctx.fillStyle = colorOf(app, p.background || p.bg, hover ? C.rowHover : C.chip); ctx.fill();
+        rr(ctx, r.x + .5, r.y + .5, r.w - 1, r.h - 1, radius); ctx.strokeStyle = C.line; ctx.stroke();
+      }
+      ctx.font = fontOf({ size: p.size || 15, weight: 600 });
+      ctx.fillStyle = colorOf(app, p.color, ghost ? C.ink : C.accentInk);
+      ctx.textBaseline = 'middle';
+      const label = ellipsize(app, p.text || '', { size: p.size || 15, weight: 600 }, r.w - 16);
+      ctx.fillText(label, r.x + (r.w - ctx.measureText(label).width) / 2, r.y + r.h / 2 + 1);
+      ctx.restore();
+      break;
+    }
+    case 'Input': {
+      const focused = app.ui.focusedPath === node.path;
+      let dx = 0;
+      if (node.state.shakeUntil && performance.now() < node.state.shakeUntil) {
+        dx = Math.sin(performance.now() / 28) * 5;
+      }
+      const x = r.x + dx;
+      rr(ctx, x, r.y, r.w, r.h, p.radius !== undefined ? p.radius : 14);
+      ctx.fillStyle = colorOf(app, p.background || p.bg, C.card); ctx.fill();
+      rr(ctx, x + .5, r.y + .5, r.w - 1, r.h - 1, p.radius !== undefined ? p.radius : 14);
+      ctx.strokeStyle = focused ? C.accent : C.line;
+      ctx.lineWidth = focused ? 2 : 1; ctx.stroke(); ctx.lineWidth = 1;
+      const value = inputValue(node);
+      const padX = p.padX ?? 16, textW = Math.max(0, r.w - padX * 2);
+      ctx.font = fontOf({ size: p.size || 16 });
+      ctx.textBaseline = 'middle';
+      ctx.save();
+      rr(ctx, x + 2, r.y + 2, r.w - 4, r.h - 4, 12); ctx.clip();
+      if (!value) {
+        ctx.fillStyle = C.faint;
+        ctx.fillText(p.placeholder || '', x + padX, r.y + r.h / 2 + 1);
+      } else {
+        const caret = focused ? app.ui.caret : value.length;
+        const caretW = ctx.measureText(value.slice(0, caret)).width;
+        const shift = Math.max(0, caretW - textW + 8);
+        const tx = x + padX - shift;
+        if (focused && app.ui.selStart !== app.ui.selEnd) {
+          const a = ctx.measureText(value.slice(0, app.ui.selStart)).width;
+          const b = ctx.measureText(value.slice(0, app.ui.selEnd)).width;
+          ctx.fillStyle = 'rgba(255,122,69,0.30)';
+          ctx.fillRect(tx + a, r.y + 9, b - a, r.h - 18);
+        }
+        ctx.fillStyle = colorOf(app, p.color, C.ink);
+        ctx.fillText(value, tx, r.y + r.h / 2 + 1);
+        if (focused && app.ui.composing) {
+          ctx.strokeStyle = C.accent; ctx.beginPath();
+          ctx.moveTo(tx, r.y + r.h - 11);
+          ctx.lineTo(tx + ctx.measureText(value).width, r.y + r.h - 11); ctx.stroke();
+        }
+        if (focused && app.ui.selStart === app.ui.selEnd && (performance.now() % 1060) < 560) {
+          ctx.fillStyle = C.accent;
+          ctx.fillRect(tx + caretW, r.y + 11, 2, r.h - 22);
+        }
+      }
+      if (focused && !value && (performance.now() % 1060) < 560) {
+        ctx.fillStyle = C.accent;
+        ctx.fillRect(x + padX, r.y + 11, 2, r.h - 22);
+      }
+      ctx.restore();
+      break;
+    }
+    case 'Switch': {
+      const t = node.state.switchT || 0;
+      rr(ctx, r.x, r.y, r.w, r.h, r.h / 2);
+      ctx.fillStyle = mixColor('#ecd9c0', '#ff7a45', t); ctx.fill();
+      const knobX = r.x + 3 + t * (r.w - r.h);
+      ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.18)'; ctx.shadowBlur = 5; ctx.shadowOffsetY = 2;
+      ctx.beginPath(); ctx.arc(knobX + (r.h - 6) / 2, r.y + r.h / 2, (r.h - 6) / 2, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff'; ctx.fill(); ctx.restore();
+      break;
+    }
+    case 'Slider': {
+      const min = p.min ?? 0, max = p.max ?? 100;
+      const v = sliderValue(node);
+      const t = max === min ? 0 : Math.max(0, Math.min(1, (v - min) / (max - min)));
+      const cy = r.y + r.h / 2, trackX = r.x + 12, trackW = Math.max(0, r.w - 24);
+      rr(ctx, trackX, cy - 3, trackW, 6, 3); ctx.fillStyle = C.track; ctx.fill();
+      if (trackW * t > 0) { rr(ctx, trackX, cy - 3, trackW * t, 6, 3); ctx.fillStyle = C.accent; ctx.fill(); }
+      const kx = trackX + trackW * t;
+      ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.20)'; ctx.shadowBlur = 6; ctx.shadowOffsetY = 2;
+      ctx.beginPath(); ctx.arc(kx, cy, app.ui.pressedPath === node.path ? 13 : 11, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff'; ctx.fill(); ctx.restore();
+      ctx.beginPath(); ctx.arc(kx, cy, 4.5, 0, Math.PI * 2); ctx.fillStyle = C.accent; ctx.fill();
+      break;
+    }
+    case 'Image': {
+      const radius = p.radius || 0;
+      rr(ctx, r.x, r.y, r.w, r.h, radius);
+      ctx.fillStyle = colorOf(app, p.background || p.bg, C.chip); ctx.fill();
+      const entry = p.src ? loadImage(p.src) : null;
+      if (entry && entry.loaded && entry.img) {
+        const img = entry.img;
+        ctx.save();
+        rr(ctx, r.x, r.y, r.w, r.h, radius); ctx.clip();
+        const fit = p.fit || 'cover';
+        const scale = fit === 'contain'
+          ? Math.min(r.w / img.naturalWidth, r.h / img.naturalHeight)
+          : Math.max(r.w / img.naturalWidth, r.h / img.naturalHeight);
+        const dw = fit === 'fill' ? r.w : img.naturalWidth * scale;
+        const dh = fit === 'fill' ? r.h : img.naturalHeight * scale;
+        ctx.drawImage(img, r.x + (r.w - dw) / 2, r.y + (r.h - dh) / 2, dw, dh);
+        ctx.restore();
+      }
+      break;
+    }
+    case 'ScrollList': paintList(app, node); break;
+    default: break;
+  }
+  if (alpha !== undefined) ctx.restore();
+}
+function inputValue(node) {
+  return node.props.value !== undefined ? String(node.props.value ?? '') : (node.state.value || '');
+}
+function sliderValue(node) {
+  return node.props.value !== undefined ? Number(node.props.value) : (node.state.value ?? node.props.min ?? 0);
+}
+function switchChecked(node) {
+  return node.props.checked !== undefined ? !!node.props.checked : !!node.state.checked;
+}
+
+function paintList(app, node) {
+  const ctx = app.ctx, C = app.palette, p = node.props, r = node.rect;
+  const radius = p.radius !== undefined ? p.radius : 18;
+  rr(ctx, r.x, r.y, r.w, r.h, radius);
+  ctx.fillStyle = colorOf(app, p.background || p.bg, C.card); ctx.fill();
+  if (p.border !== false && p.borderWidth !== 0) {
+    rr(ctx, r.x + .5, r.y + .5, r.w - 1, r.h - 1, radius);
+    ctx.strokeStyle = C.line;
+    ctx.lineWidth = p.borderWidth ?? 1;
+    ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+  const rh = p.rowHeight ?? 52;
+  const rows = node.children;
+  const contentH = rows.length * rh;
+  const maxScroll = Math.max(0, contentH - r.h);
+  node.state.scrollY = Math.max(0, Math.min(node.state.scrollY || 0, maxScroll));
+  const first = Math.max(0, Math.floor(node.state.scrollY / rh));
+  const last = Math.min(rows.length - 1, Math.ceil((node.state.scrollY + r.h) / rh));
+  node._visibleRows = [];
+  app.stats.visibleRows = Math.max(0, last - first + 1);
+  ctx.save();
+  rr(ctx, r.x + 1, r.y + 1, r.w - 2, r.h - 2, Math.max(0, radius - 1)); ctx.clip();
+  for (let idx = first; idx <= last; idx++) {
+    const row = rows[idx];
+    const ry = r.y + idx * rh - node.state.scrollY;
+    if (app.ui.hoverRowPath === row.path && row.props.bg === undefined && row.props.background === undefined) {
+      ctx.fillStyle = C.rowHover;
+      ctx.fillRect(r.x, ry, r.w, rh);
+    }
+    /* 行上的 margin 在 rowHeight 槽位内生效（内缩），不改变行高与滚动总高；
+     * 行显式 width/height 也在槽位内生效 */
+    const rm = margin4(row.props);
+    layout(app, row, r.x + rm.l, ry + rm.t,
+      row.props.w !== undefined ? row.props.w : Math.max(0, r.w - rm.l - rm.r),
+      row.props.h !== undefined ? row.props.h : Math.max(0, rh - rm.t - rm.b));
+    node._visibleRows.push(row);
+    paint(app, row);
+    if (p.divider !== false && idx < rows.length - 1) {
+      ctx.strokeStyle = C.line; ctx.beginPath();
+      ctx.moveTo(r.x + 16, ry + rh - .5); ctx.lineTo(r.x + r.w - 16, ry + rh - .5); ctx.stroke();
+    }
+  }
+  ctx.restore();
+  if (contentH > r.h) {
+    const thumbH = Math.max(36, r.h * r.h / contentH);
+    const thumbY = r.y + (r.h - thumbH) * (node.state.scrollY / maxScroll);
+    node._thumb = { x: r.x + r.w - 9, y: thumbY, w: 5, h: thumbH };
+    rr(ctx, node._thumb.x, thumbY, 5, thumbH, 2.5);
+    ctx.fillStyle = C.faint; ctx.globalAlpha = 0.65; ctx.fill(); ctx.globalAlpha = 1;
+  } else {
+    node._thumb = null;
+  }
+}
+
+/* ---------------- 命中测试与事件冒泡 ---------------- */
+function hitTest(node, x, y, path) {
+  const r = node.rect;
+  if (x < r.x || x > r.x + r.w || y < r.y || y > r.y + r.h) return null;
+  path.push(node);
+  if (node.type === 'ScrollList') {
+    const rows = node._visibleRows || [];
+    for (let k = rows.length - 1; k >= 0; k--) {
+      const hit = hitTest(rows[k], x, y, path.slice());
+      if (hit) return hit;
+    }
+    return { node, path };
+  }
+  for (let k = node.children.length - 1; k >= 0; k--) {
+    const hit = hitTest(node.children[k], x, y, path.slice());
+    if (hit) return hit;
+  }
+  return { node, path };
+}
+function dispatch(app, hit, handlerName, ev) {
+  if (!hit) return;
+  let stopped = false;
+  ev.stopPropagation = () => { stopped = true; };
+  ev.app = app;
+  for (let k = hit.path.length - 1; k >= 0 && !stopped; k--) {
+    const fn = hit.path[k].props[handlerName];
+    if (typeof fn === 'function') {
+      ev.node = hit.path[k];
+      ev.currentTarget = hit.path[k];
+      if (fn(ev) === true) break;
+    }
+  }
+}
+
+/* ---------------- createApp：把组件树挂到一块 canvas 上 ----------------
+ * options: {
+ *   dark: signal<boolean> | boolean,   // 深色主题（颜色逐帧插值过渡）
+ *   onStats: ({fps, paints, visibleRows}) => void,
+ *   background: 画布底色 token 或颜色，默认 'bg'
+ * }
+ * 返回 app：{ destroy(), repaint(), burst(x,y), stats, canvas }
+ */
+function createApp(canvas, rootInput, options) {
+  options = options || {};
+  for (const k of Object.keys(options)) {
+    if (!['dark', 'theme', 'background', 'onStats'].includes(k)) {
+      const suggestion = suggestName(k, ['dark', 'theme', 'background', 'onStats']);
+      throw new Error('未知 option：createApp 的 options 里有 ' + k
+        + '，只接受 dark / theme / background / onStats。'
+        + (suggestion ? '是不是想写 ' + suggestion + '？' : ''));
+    }
+  }
+  if (options.dark !== undefined && typeof options.dark !== 'boolean' && !isSignal(options.dark)) {
+    throw new Error('option 传错了：createApp 的 dark 收到 ' + describeValue(options.dark)
+      + '，只接受布尔值或 signal<boolean>。');
+  }
+  if (options.theme !== undefined && !['dark', 'light'].includes(options.theme)) {
+    throw new Error('option 传错了：createApp 的 theme 收到 ' + describeValue(options.theme)
+      + '，只接受 "dark" | "light"。');
+  }
+  if (options.background !== undefined
+      && (typeof options.background !== 'string' || options.background === '')) {
+    throw new Error('option 传错了：createApp 的 background 收到 ' + describeValue(options.background)
+      + '，只接受颜色字符串（主题 token 或 CSS 颜色）。');
+  }
+  if (options.onStats !== undefined && typeof options.onStats !== 'function') {
+    throw new Error('option 传错了：createApp 的 onStats 收到 ' + describeValue(options.onStats)
+      + '，只接受函数。');
+  }
+  const ctx = canvas.getContext('2d');
+  const app = {
+    canvas, ctx, options,
+    root: null,
+    cssW: 0, cssH: 0,
+    palette: { ...LIGHT },
+    themeT: 0,
+    ui: { hoverPath: null, pressedPath: null, hoverRowPath: null, focusedPath: null,
+          caret: 0, selStart: 0, selEnd: 0, composing: false },
+    stateStore: new Map(),
+    hookStore: new Map(),
+    stats: { fps: 60, paints: 0, visibleRows: 0 },
+    particles: [],
+    _switches: [], _lists: [],
+    _needsLayout: true, _needsPaint: true, _destroyed: false,
+    _focusedNode: null, _dragging: null, _downHit: null, _downPos: null, _moved: false,
+    repaint() { app._needsPaint = true; },
+    relayout() { app._needsLayout = true; app._needsPaint = true; },
+    getRoot() { return app.root; },
+    burst(x, y) {
+      for (let k = 0; k < 16; k++) {
+        const a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 160;
+        app.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 70,
+          r: 2.5 + Math.random() * 3.5, life: 1,
+          color: [app.palette.accent, app.palette.accent2, '#ffd9a0'][k % 3] });
+      }
+      app.repaint();
+    },
+    destroy() {
+      if (app._destroyed) return;
+      app._destroyed = true;
+      liveApps.delete(app);
+      if (app._disposeEffect) app._disposeEffect();
+      if (app._raf) cancelAnimationFrame(app._raf);
+      if (app._ro) app._ro.disconnect();
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerUp);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('wheel', onWheel);
+      document.removeEventListener('selectionchange', onSelectionChange);
+      if (app._hiddenInput && app._hiddenInput.parentNode && app._hiddenInput.parentNode.removeChild) {
+        app._hiddenInput.parentNode.removeChild(app._hiddenInput);
+      }
+    }
+  };
+  liveApps.add(app);
+
+  /* 隐藏 input：承接键盘与 IME，本身不可见 */
+  const hidden = document.createElement('input');
+  hidden.type = 'text';
+  hidden.autocomplete = 'off';
+  hidden.autocapitalize = 'off';
+  hidden.spellcheck = false;
+  hidden.setAttribute('aria-hidden', 'true');
+  hidden.tabIndex = -1;
+  Object.assign(hidden.style, {
+    position: 'absolute', left: '0px', top: '0px', width: '120px', height: '32px',
+    opacity: '0', pointerEvents: 'none', fontSize: '16px', border: '0', padding: '0'
+  });
+  const parent = canvas.parentNode;
+  if (parent) {
+    if (typeof getComputedStyle === 'function' && getComputedStyle(parent).position === 'static') {
+      parent.style.position = 'relative';
+    }
+    parent.appendChild(hidden);
+  }
+  app._hiddenInput = hidden;
+  if (!canvas.style.touchAction) canvas.style.touchAction = 'none';
+
+  function isDark() {
+    const d = options.dark;
+    if (isSignal(d)) return !!d.get();
+    if (typeof d === 'boolean') return d;
+    return options.theme === 'dark';
+  }
+  function refreshPalette() {
+    app.palette = {};
+    for (const k in LIGHT) app.palette[k] = mixColor(LIGHT[k], DARK[k], app.themeT);
+  }
+  if (isDark()) { app.themeT = 1; refreshPalette(); }
+
+  /* 渲染：signal 变化 -> 重新展开组件树（状态靠 path/key 保留） */
+  let rendering = false, renderQueued = false;
+  function renderNow() {
+    if (rendering) { renderQueued = true; return; }
+    rendering = true;
+    try {
+      app._switches = [];
+      app._lists = [];
+      const vnode = typeof rootInput === 'function' ? jsx(rootInput, {}) : rootInput;
+      app.root = expand(app, vnode, 'root')
+        || makeNode(app, 'View', {}, [], 'root', undefined);
+      /* 同步开关动画起点 */
+      app._switches.forEach(sw => {
+        if (sw.state.switchT === undefined) sw.state.switchT = switchChecked(sw) ? 1 : 0;
+      });
+      /* 输入框受控值同步回隐藏 input（不打断组词） */
+      if (app._focusedNode && !app.ui.composing) {
+        const fresh = findByPath(app.root, app.ui.focusedPath);
+        if (fresh) {
+          app._focusedNode = fresh;
+          const v = inputValue(fresh);
+          if (hidden.value !== v && document.activeElement === hidden) {
+            const caret = Math.min(app.ui.caret, v.length);
+            hidden.value = v;
+            try { hidden.setSelectionRange(caret, caret); } catch (_) {}
+          }
+        }
+      }
+      app.relayout();
+    } finally {
+      rendering = false;
+    }
+    if (renderQueued) { renderQueued = false; renderNow(); }
+  }
+  try {
+    app._disposeEffect = effect(() => { isDark(); renderNow(); });
+  } catch (err) {
+    liveApps.delete(app);
+    if (hidden.parentNode && hidden.parentNode.removeChild) hidden.parentNode.removeChild(hidden);
+    throw err;
+  }
+  app.requestRender = () => { if (app._disposeEffect.run) app._disposeEffect.run(); else renderNow(); };
+
+  function findByPath(node, path) {
+    if (!node || !path) return null;
+    if (node.path === path) return node;
+    for (const c of node.children) {
+      const found = findByPath(c, path);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 3);
+    app.cssW = rect.width; app.cssH = rect.height;
+    canvas.width = Math.max(1, Math.round(app.cssW * dpr));
+    canvas.height = Math.max(1, Math.round(app.cssH * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    app.relayout();
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    app._ro = new ResizeObserver(resize);
+    app._ro.observe(canvas);
+  }
+  resize();
+
+  /* 帧循环：按需布局/重绘，动画时连续帧 */
+  let lastFrame = performance.now(), fpsEma = 60, lastStatsAt = 0;
+  function frame(now) {
+    if (app._destroyed) return;
+    app._raf = requestAnimationFrame(frame);
+    const dt = Math.min(50, Math.max(0, now - lastFrame));
+    lastFrame = now;
+    if (dt > 0) fpsEma = fpsEma * 0.92 + (1000 / dt) * 0.08;
+    app.stats.fps = Math.round(fpsEma);
+    let animating = false;
+
+    const targetT = isDark() ? 1 : 0;
+    if (Math.abs(app.themeT - targetT) > 0.001) {
+      app.themeT += (targetT - app.themeT) * Math.min(1, dt / 90);
+      refreshPalette();
+      animating = true;
+    }
+    app._switches.forEach(sw => {
+      const target = switchChecked(sw) ? 1 : 0;
+      const cur = sw.state.switchT ?? target;
+      if (Math.abs(cur - target) > 0.001) {
+        sw.state.switchT = cur + (target - cur) * Math.min(1, dt / 70);
+        animating = true;
+      }
+    });
+    app._lists.forEach(list => {
+      const vel = list.state.scrollVel || 0;
+      if (Math.abs(vel) > 0.02 && !(app._dragging && app._dragging.node === list)) {
+        list.state.scrollY = (list.state.scrollY || 0) + vel * dt;
+        list.state.scrollVel = vel * Math.pow(0.94, dt / 16.7);
+        animating = true;
+      }
+    });
+    if (app.particles.length) {
+      app.particles = app.particles.filter(pt => (pt.life -= dt / 650) > 0);
+      app.particles.forEach(pt => {
+        pt.x += pt.vx * dt / 1000; pt.y += pt.vy * dt / 1000; pt.vy += 420 * dt / 1000;
+      });
+      animating = true;
+    }
+    if (app.ui.focusedPath) animating = true; /* 光标闪烁 */
+    if (app._focusedNode && app._focusedNode.state.shakeUntil > now) animating = true;
+
+    if (app._needsLayout && app.root) {
+      /* 根节点撑满 canvas，width/height 不生效；margin 例外，会让根节点内缩 */
+      const rm = margin4(app.root.props);
+      layout(app, app.root, rm.l, rm.t,
+        Math.max(0, app.cssW - rm.l - rm.r), Math.max(0, app.cssH - rm.t - rm.b));
+      app._needsLayout = false;
+      app._needsPaint = true;
+    }
+    if ((app._needsPaint || animating) && app.root) {
+      ctx.clearRect(0, 0, app.cssW, app.cssH);
+      ctx.fillStyle = colorOf(app, options.background, app.palette.bg);
+      ctx.fillRect(0, 0, app.cssW, app.cssH);
+      paint(app, app.root);
+      app.particles.forEach(pt => {
+        ctx.globalAlpha = Math.max(0, pt.life);
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+        ctx.fillStyle = pt.color; ctx.fill();
+      });
+      ctx.globalAlpha = 1;
+      app.stats.paints++;
+      app._needsPaint = false;
+    }
+    if (options.onStats && now - lastStatsAt > 600) {
+      lastStatsAt = now;
+      options.onStats({ ...app.stats });
+    }
+  }
+  app._raf = requestAnimationFrame(frame);
+
+  /* -------- 指针事件 -------- */
+  function posOf(e) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+  function sliderSet(node, x) {
+    const r = node.rect;
+    const t = Math.max(0, Math.min(1, (x - r.x - 12) / Math.max(1, r.w - 24)));
+    const min = node.props.min ?? 0, max = node.props.max ?? 100;
+    let v = min + t * (max - min);
+    if (node.props.step) v = Math.round(v / node.props.step) * node.props.step;
+    if (node.props.round !== false && Number.isInteger(min) && Number.isInteger(max)) v = Math.round(v);
+    if (node.props.value === undefined) node.state.value = v;
+    if (typeof node.props.onChange === 'function') node.props.onChange(v);
+    app.repaint();
+  }
+  function focusInput(node) {
+    app.ui.focusedPath = node.path;
+    app._focusedNode = node;
+    hidden.value = inputValue(node);
+    hidden.style.left = node.rect.x + 'px';
+    hidden.style.top = node.rect.y + 'px';
+    try { hidden.focus({ preventScroll: true }); } catch (_) { hidden.focus(); }
+    const end = hidden.value.length;
+    try { hidden.setSelectionRange(end, end); } catch (_) {}
+    app.ui.caret = app.ui.selStart = app.ui.selEnd = end;
+    app.repaint();
+  }
+  function blurInput() {
+    if (!app.ui.focusedPath) return;
+    app.ui.focusedPath = null;
+    app._focusedNode = null;
+    if (document.activeElement === hidden) hidden.blur();
+    app.repaint();
+  }
+
+  function onPointerDown(e) {
+    const { x, y } = posOf(e);
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    const hit = app.root ? hitTest(app.root, x, y, []) : null;
+    app._downHit = hit;
+    app._downPos = { x, y };
+    app._moved = false;
+    app._lists.forEach(l => { l.state.scrollVel = 0; });
+    if (hit) {
+      app.ui.pressedPath = hit.node.path;
+      const inputNode = hit.path.find(nd => nd.type === 'Input');
+      if (inputNode) focusInput(inputNode); else blurInput();
+      if (hit.node.type === 'Slider') {
+        app._dragging = { kind: 'slider', node: hit.node };
+        sliderSet(hit.node, x);
+      } else {
+        const listNode = hit.path.find(nd => nd.type === 'ScrollList');
+        if (listNode) {
+          const th = listNode._thumb;
+          if (th && x >= th.x - 8 && x <= th.x + th.w + 4 && y >= th.y && y <= th.y + th.h) {
+            app._dragging = { kind: 'thumb', node: listNode, startY: y, startScroll: listNode.state.scrollY || 0 };
+          } else {
+            app._dragging = { kind: 'scroll', node: listNode, startY: y,
+              startScroll: listNode.state.scrollY || 0, samples: [] };
+          }
+        }
+      }
+      dispatch(app, hit, 'onPointerDown', { x, y, target: hit.node });
+    }
+    app.repaint();
+  }
+  function onPointerMove(e) {
+    const { x, y } = posOf(e);
+    if (app._downPos && Math.hypot(x - app._downPos.x, y - app._downPos.y) > 7) app._moved = true;
+    const drag = app._dragging;
+    if (drag && drag.kind === 'slider') { sliderSet(drag.node, x); return; }
+    if (drag && drag.kind === 'scroll') {
+      drag.node.state.scrollY = drag.startScroll - (y - drag.startY);
+      const now = performance.now();
+      drag.samples.push({ y, t: now });
+      drag.samples = drag.samples.filter(s => now - s.t < 90);
+      app.repaint();
+      return;
+    }
+    if (drag && drag.kind === 'thumb') {
+      const r = drag.node.rect;
+      const contentH = drag.node.children.length * (drag.node.props.rowHeight || 52);
+      const thumbH = Math.max(36, r.h * r.h / contentH);
+      drag.node.state.scrollY = drag.startScroll
+        + (y - drag.startY) * (contentH - r.h) / Math.max(1, r.h - thumbH);
+      app.repaint();
+      return;
+    }
+    if (e.pointerType === 'mouse' && app.root) {
+      const hit = hitTest(app.root, x, y, []);
+      const newHover = hit ? hit.node.path : null;
+      const rowNode = hit ? hit.path.find(nd => nd.path.includes('/row/')) : null;
+      const newRow = rowNode ? rowNode.path : null;
+      if (newHover !== app.ui.hoverPath || newRow !== app.ui.hoverRowPath) {
+        app.ui.hoverPath = newHover;
+        app.ui.hoverRowPath = newRow;
+        canvas.style.cursor = !hit ? 'default'
+          : ['Button', 'Switch', 'Slider', 'ScrollList'].includes(hit.node.type) ? 'pointer'
+          : hit.node.type === 'Input' ? 'text' : 'default';
+        app.repaint();
+      }
+    }
+  }
+  function onPointerUp(e) {
+    const { x, y } = posOf(e);
+    const drag = app._dragging;
+    if (drag && drag.kind === 'scroll' && app._moved) {
+      const s = drag.samples;
+      if (s.length >= 2) {
+        const first = s[0], last = s[s.length - 1];
+        if (last.t > first.t) drag.node.state.scrollVel = -(last.y - first.y) / (last.t - first.t);
+      }
+    }
+    if (!app._moved && app._downHit && app.root) {
+      const hit = hitTest(app.root, x, y, []);
+      if (hit && hit.node.path === app._downHit.node.path) {
+        if (hit.node.type === 'Switch') {
+          const next = !switchChecked(hit.node);
+          if (hit.node.props.checked === undefined) hit.node.state.checked = next;
+          if (typeof hit.node.props.onChange === 'function') hit.node.props.onChange(next);
+          app.requestRender();
+        }
+        dispatch(app, hit, 'onClick', { x, y, target: hit.node });
+      }
+    }
+    app._dragging = null;
+    app._downHit = null;
+    app._downPos = null;
+    app.ui.pressedPath = null;
+    app.repaint();
+  }
+  function onPointerLeave() {
+    app.ui.hoverPath = null;
+    app.ui.hoverRowPath = null;
+    app.repaint();
+  }
+  function onWheel(e) {
+    const { x, y } = posOf(e);
+    if (!app.root) return;
+    const hit = hitTest(app.root, x, y, []);
+    const listNode = hit && hit.path.find(nd => nd.type === 'ScrollList');
+    if (listNode) {
+      e.preventDefault();
+      const delta = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+      listNode.state.scrollY = (listNode.state.scrollY || 0) + delta;
+      listNode.state.scrollVel = 0;
+      app.repaint();
+    }
+  }
+  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerUp);
+  canvas.addEventListener('pointerleave', onPointerLeave);
+  canvas.addEventListener('wheel', onWheel, { passive: false });
+
+  /* -------- 隐藏 input：键盘与 IME -------- */
+  function syncFromHidden() {
+    const node = app._focusedNode;
+    if (!node) return;
+    const v = hidden.value;
+    app.ui.caret = hidden.selectionStart ?? v.length;
+    app.ui.selStart = hidden.selectionStart ?? app.ui.caret;
+    app.ui.selEnd = hidden.selectionEnd ?? app.ui.caret;
+    if (node.props.value === undefined) node.state.value = v;
+    if (typeof node.props.onInput === 'function') node.props.onInput(v);
+    else if (typeof node.props.onChange === 'function') node.props.onChange(v);
+    app.requestRender();
+    app.repaint();
+  }
+  function onSelectionChange() {
+    if (document.activeElement === hidden && app._focusedNode) {
+      app.ui.caret = hidden.selectionStart ?? hidden.value.length;
+      app.ui.selStart = hidden.selectionStart ?? app.ui.caret;
+      app.ui.selEnd = hidden.selectionEnd ?? app.ui.caret;
+      app.repaint();
+    }
+  }
+  hidden.addEventListener('input', syncFromHidden);
+  hidden.addEventListener('keyup', onSelectionChange);
+  hidden.addEventListener('compositionstart', () => { app.ui.composing = true; app.repaint(); });
+  hidden.addEventListener('compositionend', () => { app.ui.composing = false; syncFromHidden(); });
+  hidden.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !app.ui.composing && app._focusedNode) {
+      e.preventDefault();
+      const node = app._focusedNode;
+      const fn = node.props.onSubmit || node.props.onEnter;
+      if (typeof fn === 'function') fn(hidden.value);
+    }
+  });
+  hidden.addEventListener('blur', () => {
+    if (app.ui.focusedPath) { app.ui.focusedPath = null; app._focusedNode = null; app.repaint(); }
+  });
+  document.addEventListener('selectionchange', onSelectionChange);
+
+  return app;
+}
+function render(rootInput, canvas, options) {
+  return createApp(canvas, rootInput, options);
+}
+
+return {
+  VERSION, signal, computed, effect, useSignal, useApp,
+  jsx, jsxs, h, createElement, Fragment,
+  Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, Image, Spacer, Paw,
+  createApp, render, transformJSX
+};
+})();
+
+
+/* ES module 出口（页面内嵌版用 window.CanvasUI，仓库版用具名导出） */
+export const {
+  VERSION, signal, computed, effect, useSignal, useApp,
+  jsx, jsxs, h, createElement, Fragment,
+  Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, Image, Spacer, Paw,
+  createApp, render, transformJSX
+} = CanvasUI;
+export default CanvasUI;

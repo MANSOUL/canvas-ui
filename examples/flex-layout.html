@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flex 布局 · canvas-ui 示例</title>
+<style>
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:#f7f1e8; display:flex; flex-direction:column; align-items:center; padding:24px; }
+  h1 { font-size:18px; color:#4a3728; }
+  p { color:#8a7460; font-size:14px; max-width:560px; }
+  canvas { width:min(480px,92vw); height:560px; border-radius:20px;
+            box-shadow:0 12px 40px rgba(90,60,30,.18); background:#fffaf2; }
+</style>
+</head>
+<body>
+<h1>Flex 布局</h1>
+<p>Column/Row、flex、margin、align/justify、flexShrink 一次看全。整个界面画在下面这块 canvas 上，DOM 里没有可见控件。源码就在本文件里，用库自带的 transformJSX 在浏览器里转译 JSX——双击打开或任意静态伺服即可。</p>
+<canvas id="app"></canvas>
+
+<script type="text/jsx" id="app-jsx">
+function Box(props) {
+  const { color, label, ...rest } = props;
+  return (
+    <View background={color} radius={12} padding={12} {...rest}>
+      <Text color="white" weight={600}>{label}</Text>
+    </View>
+  );
+}
+function App() {
+  return (
+    <Column padding={20} gap={16}>
+      <Text size={22} weight={700}>Flex 布局演示</Text>
+      <Text color="sub">Row 里 flex 按比例瓜分剩余空间：</Text>
+      <Row gap={10}>
+        <Box color="#e07856" label="flex=1" flex={1} />
+        <Box color="#5b8e7d" label="flex=2" flex={2} />
+        <Box color="#bc6c25" label="80px" width={80} />
+      </Row>
+      <Text color="sub">margin 真实现（与 gap 叠加、不折叠）：</Text>
+      <Column gap={8}>
+        <Box color="#606c38" label="marginLeft=40" marginLeft={40} />
+        <Box color="#283618" label="marginTop=24" marginTop={24} />
+      </Column>
+      <Text color="sub">空间不足时 flexShrink 压缩（默认 0，不传不压）：</Text>
+      <Row gap={10}>
+        <Box color="#9d4edd" label="300 → 压" width={300} flexShrink={1} />
+        <Box color="#4361ee" label="300 → 压" width={300} flexShrink={1} />
+      </Row>
+      <Text color="sub">justify 分布 + align 对齐：</Text>
+      <Row justify="space-between" align="center" background="chip" radius={12} padding={12}>
+        <Text>左</Text>
+        <Text size={20} weight={700}>中</Text>
+        <Text>右</Text>
+      </Row>
+    </Column>
+  );
+}
+</script>
+
+<script type="module">
+import * as UI from '../canvas-ui.js';
+const src = document.getElementById('app-jsx').textContent;
+const names = Object.keys(UI).filter((n) => n !== 'default');
+const App = new Function(...names, UI.transformJSX(src) + '; return App;')(
+  ...names.map((n) => UI[n]));
+UI.createApp(document.querySelector('#app'), App);
+</script>
+</body>
+</html>
