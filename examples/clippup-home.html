@@ -30,8 +30,9 @@
   <button onclick="__clippup.failSync()">⚠️ 同步失败</button>
   <button onclick="__clippup.toIdle()">💤 回到空闲</button>
 </div>
-<p>动画用 v1.2.0 新增的 useFrame / useAnimatedValue / offsetX/offsetY。
-撞到的库缺口清单见仓库 goals 笔记 clippup-home-gap-report-2026-12-09.md。</p>
+<p>动画用 useFrame / useAnimatedValue / offsetX/offsetY；浮层（底部菜单遮罩、Toast）
+用 v1.3.0 的 position="fixed"，长按菜单用真 onLongPress（右键也可），航空信条纹贴卡片
+顶边靠 clip 裁圆角。长按一条信件试试，点菜单外任意处关闭。</p>
 
 <script type="text/jsx" id="app-jsx">
 // 剪贴汪首页原型（假数据，交互真）——验证 canvas-ui 能否实现真实产品首页
@@ -75,10 +76,11 @@ function LetterCard(props) {
   const copied = props.copiedId === item.id;
   return (
     <Column background="card" radius={16} border={copied ? 'accent' : true}
-            borderWidth={copied ? 2 : 1} shadow padding={0} gap={0}
-            onPointerDown={() => props.onPressStart(item)}
+            borderWidth={copied ? 2 : 1} shadow padding={0} gap={0} clip
+            onLongPress={() => props.onLongPress(item)}
+            onContextMenu={() => props.onLongPress(item)}
             onClick={() => props.onTap(item)}>
-      <View paddingX={10} paddingTop={8}><Stripe /></View>
+      <Stripe />
       <Column paddingX={16} paddingTop={10} paddingBottom={12} gap={8}>
         <Row align="start" gap={10}>
           <Column flex={1} gap={6}>
@@ -124,10 +126,9 @@ function App() {
   const toastY = useAnimatedValue(70);
   const toastO = useAnimatedValue(0);
   const sheetItem = useSignal(null);
+  const sheetY = useAnimatedValue(60);
   const clock = useSignal(0);
   let toastTimer = 0;
-  let pressTimer = 0;
-  let suppressClickUntil = 0;
 
   // 连续动画靠 useFrame 推进一个时钟 signal，姿势参数在渲染时算
   useFrame((dt, now) => { clock.set(now); });
@@ -163,16 +164,11 @@ function App() {
       navigator.clipboard.writeText(item.text).then(done, fail);
     } else fail();
   }
-  function onTap(item) {
-    if (Date.now() < suppressClickUntil) return;
-    copyItem(item);
-  }
-  function onPressStart(item) {
-    clearTimeout(pressTimer);
-    pressTimer = setTimeout(() => {
-      suppressClickUntil = Date.now() + 600;
-      sheetItem.set(item);
-    }, 550);
+  function onTap(item) { copyItem(item); }
+  function openSheet(item) {
+    sheetItem.set(item);
+    sheetY.set(60);
+    sheetY.animateTo(0, { duration: 240, easing: 'spring' });
   }
   function arrive() {
     const text = SAMPLE_NEW[nextId % SAMPLE_NEW.length];
@@ -283,7 +279,7 @@ function App() {
       <ScrollView flex={1} gap={12} paddingBottom={4}>
         {items.get().map(item => (
           <LetterCard key={item.id} item={item} copiedId={copiedId.get()}
-                      onTap={onTap} onPressStart={onPressStart} />
+                      onTap={onTap} onLongPress={openSheet} />
         ))}
         <Text size={11} color="faint" align="center">
           — 邮箱到底了 · 历史保留 30 天 / 100 条 —
@@ -291,8 +287,14 @@ function App() {
       </ScrollView>
 
       {sheet
-        ? <Column background="card" radius={18} border shadow padding={16} gap={10}
-                  marginTop={-196} height={184}>
+        ? <View position="fixed" left={0} right={0} top={0} bottom={0} zIndex={10}
+                background="rgba(58,42,30,0.45)"
+                onClick={() => sheetItem.set(null)} />
+        : null}
+      {sheet
+        ? <Column position="fixed" left={16} right={16} bottom={16} zIndex={11}
+                  background="card" radius={18} border shadow padding={16} gap={10}
+                  offsetY={sheetY.get()}>
             <Text weight={700}>这封信</Text>
             <Text size={13} color="sub" wrap lineHeight={19}>
               {sheet.kind === 'image' ? '[图片条目]' : sheet.text}
@@ -313,9 +315,10 @@ function App() {
         : null}
 
       {toast.get()
-        ? <Row justify="center" height={0}>
+        ? <Row position="fixed" left={0} right={0} bottom={28} zIndex={20}
+               justify="center">
             <View background="#3a2a1e" radius={999} paddingX={18} paddingY={10}
-                  offsetY={toastY.get() - 64} opacity={toastO.get()}>
+                  offsetY={toastY.get()} opacity={toastO.get()}>
               <Text size={13} color="#fff4e6">{toast.get()}</Text>
             </View>
           </Row>

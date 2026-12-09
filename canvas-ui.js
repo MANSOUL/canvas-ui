@@ -1,5 +1,5 @@
 /* ================================================================
- * canvas-ui.js  v1.2.1
+ * canvas-ui.js  v1.3.0
  * 一个把整个应用界面画在 <canvas> 上的小 UI 库，零依赖、单文件。
  *
  * 用法（ES module + JSX，配合 esbuild/vite 的 automatic runtime）：
@@ -30,13 +30,20 @@
  * 动画：useFrame(cb) 每帧回调、useAnimatedValue(initial) 带 animateTo
  * 的数值 signal，offsetX/offsetY 是不参与布局的绘制偏移（命中跟随）。
  *
+ * 浮层：position="absolute" 脱离布局流、相对最近的定位祖先（relative/
+ * absolute/fixed）或根节点定位，top/right/bottom/left 定边、zIndex 在
+ * 同父兄弟间排序；position="fixed" 相对根节点、不随滚动、逃逸祖先
+ * clip，是遮罩/菜单/Toast 的挂法。容器 clip 把子节点裁到圆角矩形。
+ * 手势：onPointerDown/Up/Move/Cancel、onLongPress（库判定，移动/松手/
+ * 滚动取消）、onContextMenu（右键，阻止浏览器菜单）。
+ *
  * 已知代价（和 Flutter Web 同类）：文字不能选中复制、没有无障碍
  * 语义树、SEO 不友好；文本输入靠一个隐藏的 <input> 承接 IME。
  * ================================================================ */
 const CanvasUI = (() => {
 'use strict';
 
-const VERSION = '1.2.1';
+const VERSION = '1.3.0';
 const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -503,9 +510,17 @@ const PADDING_PROPS = ['padding', 'paddingX', 'paddingY', 'paddingHorizontal', '
 const COMMON_PROPS = ['key', 'children', 'style',
   'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'flex', 'flexGrow', 'flexShrink', 'alignSelf', ...MARGIN_PROPS,
-  'opacity', 'offsetX', 'offsetY', 'onClick', 'onPointerDown'];
+  'opacity', 'offsetX', 'offsetY',
+  /* 浮层定位（v1.3.0）：position 定模式，top/right/bottom/left 只在
+   * absolute/fixed 合法，zIndex 只在同父兄弟间排序 */
+  'position', 'top', 'right', 'bottom', 'left', 'zIndex',
+  /* 手势事件（v1.3.0） */
+  'onClick', 'onPointerDown', 'onPointerUp', 'onPointerMove', 'onPointerCancel',
+  'onLongPress', 'longPressDelay', 'onContextMenu'];
 const CONTAINER_PROPS = [...PADDING_PROPS, 'gap', 'align', 'alignItems', 'justify',
-  'justifyContent', 'background', 'bg', 'radius', 'border', 'borderWidth', 'shadow'];
+  'justifyContent', 'background', 'bg', 'radius', 'border', 'borderWidth', 'shadow',
+  /* clip：子节点绘制+命中裁到容器圆角矩形（v1.3.0） */
+  'clip'];
 const COMPONENT_PROPS = {
   Column: [...COMMON_PROPS, ...CONTAINER_PROPS],
   Row: [...COMMON_PROPS, ...CONTAINER_PROPS],
@@ -522,8 +537,10 @@ const COMPONENT_PROPS = {
   /* ScrollView：通用纵向滚动容器。子节点按 Column 语义排（padding/gap/align/
    * justify 都可用，justify 只在内容比容器矮时有空余可分配）；scrollTop 受控、
    * onScroll 回调、resetScroll 变化时回顶、scrollbar={false} 隐藏滚动条。 */
-  ScrollView: [...COMMON_PROPS, ...CONTAINER_PROPS, 'scrollTop', 'onScroll',
-    'resetScroll', 'scrollbar'],
+  /* ScrollView 本来就把子节点裁在视口内，clip 在这里没有意义，
+   * 不收这个 prop（传了报错并说明），免得 clip={false} 误导以为不裁 */
+  ScrollView: [...COMMON_PROPS, ...CONTAINER_PROPS.filter(k => k !== 'clip'),
+    'scrollTop', 'onScroll', 'resetScroll', 'scrollbar'],
   Image: [...COMMON_PROPS, 'src', 'fit', 'radius', 'background', 'bg'],
   Spacer: [...COMMON_PROPS],
   Paw: [...COMMON_PROPS, 'size'],
@@ -533,6 +550,7 @@ const NUMERIC_PROPS = new Set([
   'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'gap', 'flex', 'flexGrow', 'flexShrink', 'size', 'lineHeight', 'radius',
   'borderWidth', 'padX', 'rowHeight', 'opacity', 'offsetX', 'offsetY', 'min', 'max', 'step', 'shake', 'scrollTop',
+  'top', 'right', 'bottom', 'left', 'zIndex', 'longPressDelay',
   ...PADDING_PROPS.slice(1), ...MARGIN_PROPS.slice(1)
 ]);
 /* 不许负数的数值 prop（margin 全家、Slider 的 min/max/value、shake、opacity 不在此列） */
@@ -542,14 +560,16 @@ const NON_NEGATIVE_PROPS = new Set([
   ...PADDING_PROPS.slice(1)
 ]);
 /* 必须大于 0 的数值 prop */
-const POSITIVE_PROPS = new Set(['size', 'lineHeight', 'rowHeight', 'step']);
-const BOOLEAN_PROPS = new Set(['checked', 'wrap', 'mono', 'strike', 'shadow', 'divider', 'round', 'scrollbar']);
-const HANDLER_PROPS = new Set(['onClick', 'onPointerDown', 'onChange', 'onInput',
+const POSITIVE_PROPS = new Set(['size', 'lineHeight', 'rowHeight', 'step', 'longPressDelay']);
+const BOOLEAN_PROPS = new Set(['checked', 'wrap', 'mono', 'strike', 'shadow', 'divider', 'round', 'scrollbar', 'clip']);
+const HANDLER_PROPS = new Set(['onClick', 'onPointerDown', 'onPointerUp', 'onPointerMove',
+  'onPointerCancel', 'onLongPress', 'onContextMenu', 'onChange', 'onInput',
   'onSubmit', 'onEnter', 'renderItem', 'onScroll']);
 const COLOR_PROPS = new Set(['background', 'bg', 'color']);
 const NUMERIC_EXAMPLES = { opacity: '0.5', flex: '1', flexGrow: '1', flexShrink: '1',
   size: '16', weight: '700', lineHeight: '24', radius: '12', gap: '12',
-  min: '0', max: '100', step: '1', value: '50', rowHeight: '52', padX: '20', shake: '1', scrollTop: '0' };
+  min: '0', max: '100', step: '1', value: '50', rowHeight: '52', padX: '20', shake: '1', scrollTop: '0',
+  top: '0', right: '0', bottom: '0', left: '0', zIndex: '10', longPressDelay: '500' };
 function describeValue(v) {
   if (typeof v === 'string') return JSON.stringify(v);
   if (v !== null && typeof v === 'object') return Array.isArray(v) ? '一个数组' : '一个对象';
@@ -582,26 +602,23 @@ const PROP_HINTS = {
   class: 'canvas 里没有 CSS 类，请用 background / color / padding 等 props 直接写样式。',
   id: 'canvas 里没有 DOM id，节点靠组件树位置标识，不需要 id。',
   ref: '不支持 ref；要操作应用本身用 useApp()，要响应点击用 onClick。',
-  position: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
-  top: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
-  left: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
-  right: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
-  bottom: '不支持绝对定位；请用 margin / padding / gap / Spacer 排版。',
   flexWrap: '不支持 flex-wrap 换行布局；请手动拆成多个 Row/Column。',
   disabled: '暂不支持 disabled；请用 opacity 表示禁用态，并在 onClick/onChange 里拦截。',
   href: 'canvas 节点不是链接；跳转请在 onClick 里处理。',
-  onPointerUp: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
-  onMouseDown: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
-  onMouseUp: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
-  onTouchStart: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
-  onTouchEnd: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
-  onKeyDown: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
-  onFocus: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
-  onBlur: '事件只支持 onClick 和 onPointerDown（Input 另有 onInput/onSubmit，Switch/Slider 有 onChange）。',
+  pointerEvents: '不支持 pointerEvents：节点 rect 内都会挡住下层命中（遮罩正是靠这个）。想让浮层不挡点击，请缩小它的 rect，或把 onClick 挂在遮罩上处理。',
+  onDoubleClick: '没有双击事件；需要的话在 onClick 里自己记两次点击的时间间隔。',
+  onMouseDown: '没有 onMouseDown，请用 onPointerDown（鼠标/触摸/笔统一，事件里有 pointerType 和 button）。',
+  onMouseUp: '没有 onMouseUp，请用 onPointerUp。',
+  onMouseMove: '没有 onMouseMove，请用 onPointerMove。',
+  onTouchStart: '没有 onTouchStart，请用 onPointerDown（事件里有 pointerType）。',
+  onTouchEnd: '没有 onTouchEnd，请用 onPointerUp。',
+  onKeyDown: '没有键盘事件 prop；文本输入用 Input 的 onInput/onSubmit。',
+  onFocus: '没有 onFocus/onBlur；输入框状态用 Input 的 value/onInput 跟踪。',
+  onBlur: '没有 onFocus/onBlur；输入框状态用 Input 的 value/onInput 跟踪。',
   horizontal: '横向滚动暂不支持：ScrollView / ScrollList 都只做纵向滚动。横向内容请用 Row 排版，或把内容拆小。',
-  overflow: '没有 overflow prop：想让超高内容可滚请用 <ScrollView> 包住（纵向滚动），等高长列表用 <ScrollList>。',
-  overflowY: '没有 overflowY prop：想让超高内容可滚请用 <ScrollView> 包住（纵向滚动），等高长列表用 <ScrollList>。',
-  overflowX: '没有 overflowX prop，横向滚动暂不支持；纵向滚动用 <ScrollView> / <ScrollList>。',
+  overflow: '没有 overflow prop：想把子节点裁到容器圆角内用 clip（布尔）；想让超高内容可滚请用 <ScrollView> 包住（纵向滚动），等高长列表用 <ScrollList>。',
+  overflowY: '没有 overflowY prop：裁剪子节点用 clip（布尔），纵向滚动用 <ScrollView>，等高长列表用 <ScrollList>。',
+  overflowX: '没有 overflowX prop，横向滚动暂不支持；裁剪子节点用 clip（布尔），纵向滚动用 <ScrollView> / <ScrollList>。',
   scrollLeft: '没有 scrollLeft，横向滚动暂不支持；纵向位置用 ScrollView 的 scrollTop。',
   onScrollEnd: '没有 onScrollEnd；滚动位置变化用 onScroll(scrollTop) 监听。'
 };
@@ -611,6 +628,12 @@ function unknownPropError(component, name, fromStyle) {
   if (component === 'ScrollView' && (name === 'direction' || name === 'flexDirection')) {
     msg += 'ScrollView 只做纵向滚动、子节点纵向排，没有 direction；'
       + '想在某一行横向排请在里面嵌 <Row>，横向滚动暂不支持。';
+  } else if (name === 'clip' && (component === 'ScrollView' || component === 'ScrollList')) {
+    msg += component + ' 本来就把子节点裁在视口内（圆角按圆角裁），不需要也不接受 clip；'
+      + 'clip 是给 Column/Row/View 把子节点裁到圆角矩形用的。';
+  } else if (name === 'clip') {
+    msg += 'clip 只在容器 Column/Row/View 上有意义（裁子节点）；'
+      + component + ' 没有子节点可裁。想裁自己的圆角，Image/Button/Input 用 radius 本来就裁。';
   } else if (name === 'wrap' && ['Column', 'Row', 'View', 'ScrollView'].includes(component)) {
     msg += PROP_HINTS.flexWrap;
   } else if (name === 'padding' && (component === 'Button' || component === 'Input')) {
@@ -828,6 +851,60 @@ function resolveProps(raw, component) {
   if (props.fit !== undefined) {
     props.fit = enumProp(component, 'fit', props.fit, ['cover', 'contain', 'fill']);
   }
+  /* 浮层定位校验（v1.3.0）：
+   * - position: static（默认，流内）| relative（流内，只作 absolute
+   *   后代的定位基准，不支持 top/left 偏移——挪绘制位置用 offsetX/Y）
+   *   | absolute（脱离流，相对最近定位祖先或根）| fixed（脱离流，
+   *   相对根节点，不随滚动、逃逸祖先 clip）。
+   * - top/right/bottom/left 只在 absolute/fixed 合法，可为负（探出
+   *   基准框做角标）；它们定的是 margin 外框的位置，margin 照常生效。
+   * - left+right 同时给且没给 width 时横向拉伸；三者都给是冲突，
+   *   不猜谁赢（和别名冲突同规矩）。top/bottom/height 同理。
+   * - absolute/fixed 不参与 flex 分配，flex/flexGrow/flexShrink/
+   *   alignSelf 写了不会生效，直接报错。 */
+  if (props.position !== undefined) {
+    props.position = enumProp(component, 'position', props.position,
+      ['static', 'relative', 'absolute', 'fixed']);
+  }
+  const posMode = props.position || 'static';
+  const outOfFlow = posMode === 'absolute' || posMode === 'fixed';
+  for (const side of ['top', 'right', 'bottom', 'left']) {
+    if (props[side] !== undefined && !outOfFlow) {
+      throw new Error('prop 不生效：<' + component + '> 传了 ' + side + '={' + props[side]
+        + '}，但 ' + side + ' 只在 position="absolute"（相对定位祖先）或 position="fixed"'
+        + '（相对根节点）时有效；现在 position 是 "' + posMode + '"（在布局流里），'
+        + side + ' 不会生效，所以直接报错。'
+        + (posMode === 'relative'
+          ? 'relative 只作定位基准、不做偏移；想挪绘制位置请用 offsetX/offsetY，想脱离流定位请改 position="absolute"。'
+          : '想浮起来定位请加 position="absolute"，只挪绘制位置请用 offsetX/offsetY。'));
+    }
+  }
+  if (outOfFlow) {
+    for (const k of ['flex', 'flexGrow', 'flexShrink', 'alignSelf']) {
+      if (props[k] !== undefined) {
+        throw new Error('prop 不生效：<' + component + '> 是 position="' + posMode
+          + '"（脱离布局流），' + k + ' 没有剩余空间可瓜分、不会生效，所以直接报错。'
+          + '尺寸用 width/height 或 left+right / top+bottom 拉伸，位置用 top/right/bottom/left。');
+      }
+    }
+    if (props.left !== undefined && props.right !== undefined
+        && (props.width !== undefined || props.w !== undefined)) {
+      throw new Error('prop 冲突：<' + component + '> 同时传了 left、right 和 width。'
+        + 'left+right 的语义是横向拉伸定宽，再给 width 就不知道听谁的，请只留一种：'
+        + '拉伸留 left+right，定宽留 width + left（或 right）一边。');
+    }
+    if (props.top !== undefined && props.bottom !== undefined
+        && (props.height !== undefined || props.h !== undefined)) {
+      throw new Error('prop 冲突：<' + component + '> 同时传了 top、bottom 和 height。'
+        + 'top+bottom 的语义是纵向拉伸定高，再给 height 就不知道听谁的，请只留一种：'
+        + '拉伸留 top+bottom，定高留 height + top（或 bottom）一边。');
+    }
+  }
+  if (props.longPressDelay !== undefined && props.onLongPress === undefined) {
+    throw new Error('prop 不生效：<' + component + '> 传了 longPressDelay={'
+      + props.longPressDelay + '} 但没传 onLongPress，这个延迟没有任何作用，所以直接报错。'
+      + '请补上 onLongPress 处理函数，或删掉 longPressDelay（默认 500ms）。');
+  }
   /* 布尔校验（checked="false" 这类字符串在这里被拦下） */
   for (const k of Object.keys(props)) {
     if (BOOLEAN_PROPS.has(k)) props[k] = booleanProp(component, k, props[k]);
@@ -1014,6 +1091,16 @@ function expand(app, vnode, path) {
     }).filter(Boolean);
     if (!renderItem) children = expandChildren(app, vnode.children, path);
     for (const row of children) {
+      if (row.props.position === 'absolute' || row.props.position === 'fixed') {
+        throw new Error('prop 不生效：<ScrollList> 的行占满整行槽位，行上的 position="'
+          + row.props.position + '" 不会生效，所以直接报错。'
+          + '角标/浮层请放在行内部（行写 position="relative" 作基准，里面放 absolute），'
+          + '全屏浮层请挂在 ScrollList 外层用 position="fixed"。');
+      }
+      if (row.props.zIndex !== undefined) {
+        throw new Error('prop 不生效：<ScrollList> 的行按顺序绘制、互不重叠，行上的 zIndex '
+          + '不会生效，所以直接报错。zIndex 只在普通容器的同父兄弟间排序。');
+      }
       for (const k of ['flex', 'flexGrow', 'flexShrink', 'alignSelf']) {
         if (row.props[k] !== undefined) {
           throw new Error('prop 不生效：<ScrollList> 的行占满整行宽高，行上的 ' + k
@@ -1080,7 +1167,52 @@ function makeNode(app, type, props, children, path, key) {
   const stateKey = path + '|' + type + '|' + (key ?? '');
   if (!app.stateStore.has(stateKey)) app.stateStore.set(stateKey, {});
   return { type, props, children, path, key, state: app.stateStore.get(stateKey),
-           rect: { x: 0, y: 0, w: 0, h: 0 }, _cache: new Map() };
+           rect: { x: 0, y: 0, w: 0, h: 0 }, _cache: new Map(),
+           /* 子树里有没有 fixed：ScrollView 绘制剔除滚出视口的子节点时，
+            * 带 fixed 后代的不能剔（fixed 要逃逸出来画在根层） */
+           _hasFixed: props.position === 'fixed'
+             || children.some(c => c._hasFixed) };
+}
+/* ---------------- 浮层定位（v1.3.0） ----------------
+ * position 四种：
+ * - static（默认）：在布局流里。
+ * - relative：在流里，只作 absolute 后代的定位基准（不做偏移）。
+ * - absolute：脱离流（不占父空间、不参与 flex/gap/justify、不撑大
+ *   父 intrinsic 尺寸），相对最近的定位祖先（relative/absolute/
+ *   fixed）的 border-box 定位；没有定位祖先则相对根节点。
+ *   例外：ScrollView 是定位边界——它内部的 absolute 相对内容盒
+ *   定位、随内容滚动、被视口裁剪（哪怕 ScrollView 外有定位祖先，
+ *   也不逃出去；想不跟滚用 fixed 或把浮层挂到 ScrollView 外）。
+ * - fixed：脱离流，相对根节点（canvas）定位；不随任何滚动，
+ *   逃逸祖先 clip/offset/opacity，画在整棵树之上（fixed 之间按
+ *   zIndex、再按出现顺序），命中也最先。遮罩/底部菜单/Toast 用它。
+ * top/right/bottom/left 定 margin 外框的位置（margin 照常生效，
+ * border-box 在 margin 内侧），可为负探出基准框；left+right 拉伸
+ * 宽度、top+bottom 拉伸高度（与 width/height 冲突会报错）；单边 +
+ * 内容/显式尺寸定位；一边都不给默认贴基准左上（0,0）。offsetX/Y
+ * 绘制偏移在定位结果上继续叠加，命中跟随。
+ * z 序只在同父兄弟间比较（不做全局 z 序，免得命中/裁剪语义爆炸）：
+ * 排序键 (zIndex ?? 0, 是否脱离流, 文档顺序)——默认流内在下、
+ * absolute/fixed 在上、后写的在上；显式 zIndex 可跨越这个默认
+ * （流内 zIndex=2 能盖住默认 absolute，absolute zIndex=-1 能沉到
+ * 流内之下）。父节点的子树作为整体参与祖父层的排序，子节点
+ * zIndex 再大也跳不出父节点那一层（和 CSS 层叠上下文同理）。
+ * fixed 是唯一例外：它在根层统一排序，所以 fixed 之间是全局 z 序。 */
+function isOutOfFlow(node) {
+  return node.props.position === 'absolute' || node.props.position === 'fixed';
+}
+function isPositioned(node) {
+  const p = node.props.position;
+  return p === 'relative' || p === 'absolute' || p === 'fixed';
+}
+function sortedChildren(node) {
+  return node.children
+    .map((c, idx) => [c, idx])
+    .sort((a, b) =>
+      ((a[0].props.zIndex ?? 0) - (b[0].props.zIndex ?? 0))
+      || ((isOutOfFlow(a[0]) ? 1 : 0) - (isOutOfFlow(b[0]) ? 1 : 0))
+      || (a[1] - b[1]))
+    .map(([c]) => c);
 }
 
 /* ---------------- 布局：简化 Flexbox ----------------
@@ -1164,12 +1296,15 @@ function ellipsize(app, text, p, maxW) {
  * 在有固定兄弟时的表现）；份额为负时钳到 0。 */
 function measureKids(app, node, innerW, innerH, isRow, gap) {
   const kids = node.children;
-  const sizes = new Array(kids.length);
+  const sizes = new Array(kids.length).fill(null);
   const margins = kids.map(c => margin4(c.props));
   const growOf = c => c.props.flexGrow || 0;
-  const totalGrow = kids.reduce((sum, c) => sum + growOf(c), 0);
-  let usedMain = gap * Math.max(0, kids.length - 1);
+  /* absolute/fixed 脱离流：不测量进父尺寸、不占 gap（sizes 留 null） */
+  const flowKids = kids.filter(c => !isOutOfFlow(c));
+  const totalGrow = flowKids.reduce((sum, c) => sum + growOf(c), 0);
+  let usedMain = gap * Math.max(0, flowKids.length - 1);
   kids.forEach((child, idx) => {
+    if (isOutOfFlow(child)) return;
     if (growOf(child) > 0 && totalGrow > 0) return;
     const m = margins[idx];
     sizes[idx] = measure(app, child,
@@ -1180,7 +1315,7 @@ function measureKids(app, node, innerW, innerH, isRow, gap) {
   if (totalGrow > 0) {
     const innerMain = isRow ? innerW : innerH;
     kids.forEach((child, idx) => {
-      if (growOf(child) <= 0) return;
+      if (isOutOfFlow(child) || growOf(child) <= 0) return;
       const m = margins[idx];
       const share = isFinite(innerMain)
         ? Math.max(0, (innerMain - usedMain) * (growOf(child) / totalGrow)
@@ -1236,15 +1371,17 @@ function measure(app, node, availW, availH) {
       const pad = pad4(p), gap = p.gap || 0;
       const innerW = isFinite(availW) ? Math.max(0, availW - pad.l - pad.r) : Infinity;
       const innerH = isFinite(availH) ? Math.max(0, availH - pad.t - pad.b) : Infinity;
-      let main = 0, cross = 0;
+      let main = 0, cross = 0, flowCount = 0;
       const kidSizes = measureKids(app, node, innerW, innerH, isRow, gap);
       node.children.forEach((child, idx) => {
+        if (isOutOfFlow(child)) return; /* 浮层不撑大父 intrinsic 尺寸 */
+        flowCount++;
         const m = margin4(child.props);
         const cs = kidSizes[idx];
         main += isRow ? cs.w + m.l + m.r : cs.h + m.t + m.b;
         cross = Math.max(cross, isRow ? cs.h + m.t + m.b : cs.w + m.l + m.r);
       });
-      if (node.children.length > 1) main += gap * (node.children.length - 1);
+      if (flowCount > 1) main += gap * (flowCount - 1);
       size = isRow
         ? { w: main + pad.l + pad.r, h: cross + pad.t + pad.b }
         : { w: cross + pad.l + pad.r, h: main + pad.t + pad.b };
@@ -1305,16 +1442,54 @@ function setScroll(app, node, v) {
   return clamped;
 }
 
-function layout(app, node, x, y, w, h) {
+/* env: { anchor, root } —— anchor 是当前 absolute 后代的定位基准框
+ * （最近定位祖先的 border-box，或 ScrollView 内容盒，或根），
+ * root 是根节点框（fixed 的基准）。没传 env 的入口（根、ScrollList
+ * 行）以节点自身框为 anchor/root。 */
+function layout(app, node, x, y, w, h, env) {
   node.rect = { x, y, w, h };
   const p = node.props;
   if (node.type === 'Text') {
     node._lines = wrapLines(app, p.text ?? '', p, w);
     return;
   }
-  if (node.type === 'ScrollView') { layoutScrollView(app, node, x, y, w, h); return; }
+  const ownEnv = env || { anchor: node.rect, root: node.rect };
+  /* 本节点是定位节点时，它成为后代 absolute 的基准；否则沿用上层基准 */
+  const childEnv = isPositioned(node)
+    ? { anchor: node.rect, root: ownEnv.root }
+    : ownEnv;
+  if (node.type === 'ScrollView') { layoutScrollView(app, node, x, y, w, h, childEnv); return; }
   if (!['Column', 'Row', 'View', 'Fragment'].includes(node.type)) return;
-  layoutFlex(app, node, x, y, w, h);
+  layoutFlex(app, node, x, y, w, h, childEnv);
+}
+
+/* absolute/fixed 子节点定位：anchor 是基准框（absolute 用最近定位
+ * 祖先/ScrollView 内容盒/根，fixed 用根）。尺寸：显式 width/height
+ * 优先；left+right 拉伸宽、top+bottom 拉伸高；否则按内容测量，
+ * 测量可用宽/高扣掉已定边与 margin（wrap 文本不会探出基准框，
+ * 除非显式尺寸或负边）。位置：边定 margin 外框，border-box 内缩
+ * margin；一边都不给贴基准左上。min/max 照常钳制（拉伸被钳制时
+ * 按 left/top 对齐）。 */
+function layoutPositioned(app, child, anchor, env) {
+  const p = child.props, m = margin4(p);
+  const stretchW = p.left !== undefined && p.right !== undefined;
+  const stretchH = p.top !== undefined && p.bottom !== undefined;
+  const availW = Math.max(0, anchor.w
+    - (stretchW ? p.left + p.right : (p.left ?? p.right ?? 0)) - m.l - m.r);
+  const availH = Math.max(0, anchor.h
+    - (stretchH ? p.top + p.bottom : (p.top ?? p.bottom ?? 0)) - m.t - m.b);
+  const nat = measure(app, child, availW, availH);
+  let w = stretchW ? availW : nat.w;
+  let h = stretchH ? availH : nat.h;
+  w = Math.max(0, clampSize(w, p.minWidth, p.maxWidth));
+  h = Math.max(0, clampSize(h, p.minHeight, p.maxHeight));
+  const x = p.left !== undefined ? anchor.x + p.left + m.l
+    : p.right !== undefined ? anchor.x + anchor.w - p.right - m.r - w
+    : anchor.x + m.l;
+  const y = p.top !== undefined ? anchor.y + p.top + m.t
+    : p.bottom !== undefined ? anchor.y + anchor.h - p.bottom - m.b - h
+    : anchor.y + m.t;
+  layout(app, child, x, y, w, h, env);
 }
 
 /* ScrollView 布局：先按 Column 语义量内容总高（子节点固有高度之和
@@ -1325,14 +1500,15 @@ function layout(app, node, x, y, w, h) {
  * 内容比容器矮时按容器高布局，justify 的空余分配照常生效；
  * 内容更高时 free=0，justify 无空余可分（不报错，文档写明）。
  * 每次布局都钳制 scrollY：resize 变高、内容变短都不会滚过头。 */
-function layoutScrollView(app, node, x, y, w, h) {
+function layoutScrollView(app, node, x, y, w, h, env) {
   const p = node.props, pad = pad4(p), gap = p.gap || 0;
   const innerW = Math.max(0, w - pad.l - pad.r);
-  let contentH = pad.t + pad.b;
-  node.children.forEach((child, idx) => {
+  let contentH = pad.t + pad.b, flowSeen = 0;
+  node.children.forEach((child) => {
+    if (isOutOfFlow(child)) return; /* 浮层不计入内容高 */
     const m = margin4(child.props);
     const cs = measure(app, child, Math.max(0, innerW - m.l - m.r), Infinity);
-    contentH += cs.h + m.t + m.b + (idx > 0 ? gap : 0);
+    contentH += cs.h + m.t + m.b + (flowSeen++ > 0 ? gap : 0);
   });
   node._contentH = contentH;
   if (p.scrollTop === undefined) {
@@ -1340,13 +1516,19 @@ function layoutScrollView(app, node, x, y, w, h) {
   }
   const scrollY = scrollYOf(node);
   node._scrollY = scrollY;
-  layoutFlex(app, node, x, y - scrollY, w, Math.max(h, contentH));
+  /* ScrollView 是定位边界：内部 absolute 相对内容盒（随滚动、被视口
+   * 裁剪），不逃到外层定位祖先；fixed 仍相对根、不跟滚 */
+  const contentEnv = {
+    anchor: { x, y: y - scrollY, w, h: contentH },
+    root: env ? env.root : node.rect
+  };
+  layoutFlex(app, node, x, y - scrollY, w, Math.max(h, contentH), contentEnv);
 }
 
 /* Column / Row / View / Fragment / ScrollView 内容的 Flex 布局。
  * 注意 ScrollView 调进来时 y/h 是内容坐标系，node.rect 已是视口，
  * 这里不碰 rect。 */
-function layoutFlex(app, node, x, y, w, h) {
+function layoutFlex(app, node, x, y, w, h, env) {
   const p = node.props;
   const isRow = node.type === 'Row';
   const pad = pad4(p), gap = p.gap || 0;
@@ -1355,7 +1537,11 @@ function layoutFlex(app, node, x, y, w, h) {
   const innerMain = isRow ? innerW : innerH;
   const innerCross = isRow ? innerH : innerW;
   const kidSizes = measureKids(app, node, innerW, innerH, isRow, gap);
-  const kids = node.children.map((child, idx) => {
+  /* 流内子节点走 flex；absolute/fixed 在下面单独定位，不占位 */
+  const kids = node.children
+    .map((child, idx) => ({ child, idx }))
+    .filter(({ child }) => !isOutOfFlow(child))
+    .map(({ child, idx }) => {
     const m = margin4(child.props);
     const nat = kidSizes[idx];
     return {
@@ -1429,10 +1615,17 @@ function layoutFlex(app, node, x, y, w, h) {
     if (align === 'center') crossPos = (innerCross - outerCross) / 2 + k.crossMarginStart;
     else if (align === 'end') crossPos = innerCross - outerCross + k.crossMarginStart;
     const mainPos = cursor + k.mainMarginStart;
-    if (isRow) layout(app, k.child, innerX + mainPos, innerY + crossPos, mainSize, crossSize);
-    else layout(app, k.child, innerX + crossPos, innerY + mainPos, crossSize, mainSize);
+    if (isRow) layout(app, k.child, innerX + mainPos, innerY + crossPos, mainSize, crossSize, env);
+    else layout(app, k.child, innerX + crossPos, innerY + mainPos, crossSize, mainSize, env);
     cursor += mainSize + k.mainMargin + gap + extraGap;
   });
+  /* 脱离流的子节点：absolute 相对 env.anchor，fixed 相对根 */
+  const ownEnv = env || { anchor: node.rect, root: node.rect };
+  for (const child of node.children) {
+    if (!isOutOfFlow(child)) continue;
+    layoutPositioned(app, child,
+      child.props.position === 'fixed' ? ownEnv.root : ownEnv.anchor, ownEnv);
+  }
 }
 
 /* ---------------- 绘制 ---------------- */
@@ -1469,6 +1662,14 @@ function colorOf(app, v, fallback) {
 }
 
 function paint(app, node) {
+  /* fixed 逃逸祖先 clip/offset/opacity 与滚动：先收集，整棵树画完
+   * 后在根层按 (zIndex, 出现顺序) 统一画（见 frame）。fixed 内部
+   * 的 fixed 随父一起画（_paintingFixed 时不再收集），父的 clip
+   * 对它照常生效。 */
+  if (node.props.position === 'fixed' && !app._paintingFixed) {
+    app._fixedQueue.push(node);
+    return;
+  }
   const ctx = app.ctx, C = app.palette, p = node.props, r = node.rect;
   const alpha = p.opacity;
   const hasOffset = !!(p.offsetX || p.offsetY);
@@ -1481,6 +1682,9 @@ function paint(app, node) {
   }
   switch (node.type) {
     case 'Column': case 'Row': case 'View': case 'Fragment': {
+      /* 顺序：shadow+background（不被自己的 clip 裁）→ 子节点
+       * （clip 时裁到圆角矩形，嵌套 clip 叠加；absolute 子节点也
+       * 被裁，fixed 逃逸）→ border 画在子节点之上 */
       if (p.bg !== undefined) {
         if (p.shadow) { ctx.save(); ctx.shadowColor = C.shadow; ctx.shadowBlur = 18; ctx.shadowOffsetY = 6; }
         rr(ctx, r.x, r.y, r.w, r.h, p.radius || 0);
@@ -1488,6 +1692,13 @@ function paint(app, node) {
         ctx.fill();
         if (p.shadow) ctx.restore();
       }
+      if (p.clip) {
+        ctx.save();
+        rr(ctx, r.x, r.y, r.w, r.h, p.radius || 0);
+        ctx.clip();
+      }
+      sortedChildren(node).forEach(c => paint(app, c));
+      if (p.clip) ctx.restore();
       if (p.border && p.borderWidth !== 0) {
         rr(ctx, r.x + .5, r.y + .5, r.w - 1, r.h - 1, p.radius || 0);
         ctx.strokeStyle = colorOf(app, p.border === true ? 'line' : p.border, C.line);
@@ -1495,7 +1706,6 @@ function paint(app, node) {
         ctx.stroke();
         ctx.lineWidth = 1;
       }
-      node.children.forEach(c => paint(app, c));
       break;
     }
     case 'Text': {
@@ -1715,9 +1925,13 @@ function paintList(app, node) {
     /* 行上的 margin 在 rowHeight 槽位内生效（内缩），不改变行高与滚动总高；
      * 行显式 width/height 也在槽位内生效 */
     const rm = margin4(row.props);
+    /* 行内 absolute 的基准默认是行槽位（行写 relative 则是行框）；
+     * fixed 相对根。行本身不能 absolute/zIndex（expand 时已报错） */
     layout(app, row, r.x + rm.l, ry + rm.t,
       row.props.w !== undefined ? row.props.w : Math.max(0, r.w - rm.l - rm.r),
-      row.props.h !== undefined ? row.props.h : Math.max(0, rh - rm.t - rm.b));
+      row.props.h !== undefined ? row.props.h : Math.max(0, rh - rm.t - rm.b),
+      { anchor: { x: r.x, y: ry, w: r.w, h: rh },
+        root: app.root ? app.root.rect : r });
     node._visibleRows.push(row);
     paint(app, row);
     if (p.divider !== false && idx < rows.length - 1) {
@@ -1760,9 +1974,12 @@ function paintScrollView(app, node) {
   }
   ctx.save();
   rr(ctx, r.x, r.y, r.w, r.h, radius); ctx.clip();
-  for (const child of node.children) {
+  for (const child of sortedChildren(node)) {
     const cr = child.rect;
-    if (cr.y + cr.h < r.y || cr.y > r.y + r.h || cr.x + cr.w < r.x || cr.x > r.x + r.w) continue;
+    /* 滚出视口的子节点跳过绘制；但带 fixed 后代的不能跳，
+     * fixed 要逃逸到根层画（它自己的流内部分仍被这里裁掉） */
+    if (!child._hasFixed
+        && (cr.y + cr.h < r.y || cr.y > r.y + r.h || cr.x + cr.w < r.x || cr.x > r.x + r.w)) continue;
     paint(app, child);
   }
   ctx.restore();
@@ -1776,26 +1993,76 @@ function paintScrollView(app, node) {
   paintScrollbar(app, node);
 }
 
-/* ---------------- 命中测试与事件冒泡 ---------------- */
-function hitTest(node, x, y, path, ox, oy) {
+/* ---------------- 命中测试与事件冒泡 ----------------
+ * 命中顺序与绘制顺序严格逆序：同父兄弟按 (zIndex, 脱离流, 文档
+ * 顺序) 后画的先命中，浮层挡住下层。fixed 在根层最先测（全局
+ * z 序），命中即止。clip 容器：裁掉的部分点不到、也不挡下层
+ * （圆角外同样不命中）；ScrollView/ScrollList 按视口裁。没有
+ * clip 的容器，探出父框的子节点（absolute 角标、offset 偏移）
+ * 照样点得到——画得出来就点得到。 */
+function roundedContains(r, radius, x, y) {
+  if (x < r.x || x > r.x + r.w || y < r.y || y > r.y + r.h) return false;
+  const rad = Math.max(0, Math.min(radius || 0, r.w / 2, r.h / 2));
+  if (!rad) return true;
+  const cx = x < r.x + rad ? r.x + rad : x > r.x + r.w - rad ? r.x + r.w - rad : x;
+  const cy = y < r.y + rad ? r.y + rad : y > r.y + r.h - rad ? r.y + r.h - rad : y;
+  return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= rad * rad;
+}
+function hitTest(node, x, y, path, ox, oy, inFixed) {
+  /* fixed 子树由 hitTestTop 单独测（逃逸祖先 offset/clip/滚动）；
+   * 已经在 fixed 子树里时，嵌套 fixed 随父一起测 */
+  if (node.props.position === 'fixed' && !inFixed) return null;
   ox = (ox || 0) + (node.props.offsetX || 0);
   oy = (oy || 0) + (node.props.offsetY || 0);
   const r = node.rect;
-  if (x < r.x + ox || x > r.x + ox + r.w || y < r.y + oy || y > r.y + oy + r.h) return null;
-  path.push(node);
+  const shifted = { x: r.x + ox, y: r.y + oy, w: r.w, h: r.h };
+  const inside = node.props.clip
+    ? roundedContains(shifted, node.props.radius || 0, x, y)
+    : (x >= shifted.x && x <= shifted.x + shifted.w
+       && y >= shifted.y && y <= shifted.y + shifted.h);
+  const myPath = [...path, node];
   if (node.type === 'ScrollList') {
+    if (!inside) return null;
     const rows = node._visibleRows || [];
     for (let k = rows.length - 1; k >= 0; k--) {
-      const hit = hitTest(rows[k], x, y, path.slice(), ox, oy);
+      const hit = hitTest(rows[k], x, y, myPath, ox, oy, inFixed);
       if (hit) return hit;
     }
-    return { node, path };
+    return { node, path: myPath };
   }
-  for (let k = node.children.length - 1; k >= 0; k--) {
-    const hit = hitTest(node.children[k], x, y, path.slice(), ox, oy);
+  /* 子节点先测（逆绘制序）。ScrollView/clip 的子节点只在视口/
+   * 裁剪区内测；普通容器的子节点探出父框也测 */
+  const gateChildren = node.type === 'ScrollView' || node.props.clip;
+  if (!gateChildren || inside) {
+    const kids = sortedChildren(node);
+    for (let k = kids.length - 1; k >= 0; k--) {
+      const hit = hitTest(kids[k], x, y, myPath, ox, oy, inFixed);
+      if (hit) return hit;
+    }
+  }
+  return inside ? { node, path: myPath } : null;
+}
+/* 收集整棵树的 fixed 节点（带祖先 path 供冒泡）。ScrollList 只
+ * 进可见行——不可见行的 fixed rect 是过期的，不该命中。 */
+function collectFixed(node, path, out) {
+  const myPath = [...path, node];
+  if (node.props.position === 'fixed') {
+    out.push({ node, path: myPath });
+    return; /* 嵌套 fixed 随父子树测，不再单独收集 */
+  }
+  const kids = node.type === 'ScrollList' ? (node._visibleRows || []) : node.children;
+  kids.forEach(c => collectFixed(c, myPath, out));
+}
+function hitTestTop(app, x, y) {
+  if (!app.root) return null;
+  const fixed = [];
+  collectFixed(app.root, [], fixed);
+  fixed.sort((a, b) => (a.node.props.zIndex ?? 0) - (b.node.props.zIndex ?? 0));
+  for (let k = fixed.length - 1; k >= 0; k--) {
+    const hit = hitTest(fixed[k].node, x, y, fixed[k].path.slice(0, -1), 0, 0, true);
     if (hit) return hit;
   }
-  return { node, path };
+  return hitTest(app.root, x, y, [], 0, 0, false);
 }
 function dispatch(app, hit, handlerName, ev) {
   if (!hit) return;
@@ -1864,6 +2131,9 @@ function createApp(canvas, rootInput, options) {
     _frameCbs: new Map(), _tweens: new Set(), _renderGen: 0,
     _needsLayout: true, _needsPaint: true, _destroyed: false,
     _focusedNode: null, _dragging: null, _downHit: null, _downPos: null, _moved: false,
+    _fixedQueue: [], _paintingFixed: false,
+    _activePointerId: null, _longPress: null, _longPressFired: false,
+    _suppressContextMenuUntil: 0,
     repaint() { app._needsPaint = true; },
     relayout() { app._needsLayout = true; app._needsPaint = true; },
     getRoot() { return app.root; },
@@ -1883,11 +2153,13 @@ function createApp(canvas, rootInput, options) {
       if (app._disposeEffect) app._disposeEffect();
       if (app._raf) cancelAnimationFrame(app._raf);
       if (app._ro) app._ro.disconnect();
+      cancelLongPress();
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('pointercancel', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('wheel', onWheel);
       document.removeEventListener('selectionchange', onSelectionChange);
       if (app._hiddenInput && app._hiddenInput.parentNode && app._hiddenInput.parentNode.removeChild) {
@@ -1955,6 +2227,11 @@ function createApp(canvas, rootInput, options) {
       const vnode = typeof rootInput === 'function' ? jsx(rootInput, {}) : rootInput;
       app.root = expand(app, vnode, 'root')
         || makeNode(app, 'View', {}, [], 'root', undefined);
+      if (app.root.props.position === 'absolute' || app.root.props.position === 'fixed') {
+        throw new Error('prop 不生效：根节点 position="' + app.root.props.position
+          + '" 不会生效——根节点强制撑满 canvas。浮层请挂在根节点的孩子里'
+          + '（position="fixed" 相对根定位，遮罩/菜单/Toast 都这么挂）。');
+      }
       /* 同步开关动画起点 */
       app._switches.forEach(sw => {
         if (sw.state.switchT === undefined) sw.state.switchT = switchChecked(sw) ? 1 : 0;
@@ -2091,6 +2368,7 @@ function createApp(canvas, rootInput, options) {
       ctx.clearRect(0, 0, app.cssW, app.cssH);
       ctx.fillStyle = colorOf(app, options.background, app.palette.bg);
       ctx.fillRect(0, 0, app.cssW, app.cssH);
+      app._fixedQueue = [];
       paint(app, app.root);
       app.particles.forEach(pt => {
         ctx.globalAlpha = Math.max(0, pt.life);
@@ -2098,6 +2376,14 @@ function createApp(canvas, rootInput, options) {
         ctx.fillStyle = pt.color; ctx.fill();
       });
       ctx.globalAlpha = 1;
+      /* fixed 浮层最后画：按 (zIndex, 出现顺序)，在一切之上 */
+      const fixedQueue = app._fixedQueue
+        .map((node, idx) => [node, idx])
+        .sort((a, b) => ((a[0].props.zIndex ?? 0) - (b[0].props.zIndex ?? 0)) || (a[1] - b[1]));
+      app._paintingFixed = true;
+      fixedQueue.forEach(([node]) => paint(app, node));
+      app._paintingFixed = false;
+      app._fixedQueue = [];
       app.stats.paints++;
       app._needsPaint = false;
     }
@@ -2152,13 +2438,73 @@ function createApp(canvas, rootInput, options) {
     app.repaint();
   }
 
+  /* -------- 手势事件（v1.3.0） --------
+   * 事件对象：{ x, y（画布 CSS 像素坐标）, target, currentTarget,
+   * node, app, pointerId, pointerType（mouse/touch/pen）, button,
+   * stopPropagation() }，从目标向根冒泡，return true 也截停。
+   * 指针捕获：按下后 move/up/cancel 一律发给按下时的命中路径
+   * （哪怕指针已移出节点），和 setPointerCapture 一致；没按下时
+   * 的 mouse move 发给当前 hover 命中。单指针：第一根手指/鼠标
+   * 占用期间，其它 pointerId 的事件忽略。
+   * 主键（button 0 / 触摸 / 笔）才触发 click、长按、滚动拖拽、
+   * Slider/Switch/Input 聚焦；右键只发 onPointerDown/Up 和
+   * onContextMenu，不误触 click。
+   * 长按：按下时命中路径里最近的 onLongPress 节点决定时长
+   * （longPressDelay，默认 500ms），到时立即触发（不等松手）并
+   * 沿路径冒泡；移动超 10px、松手、pointercancel、滚动拖拽真正
+   * 开始（移动超点击阈值 7px 且绑了滚动容器）都会取消。长按
+   * 触发后本次松手不再触发 click；移动端长按引发的浏览器
+   * contextmenu 被抑制，不与 onLongPress 重复（没挂 onLongPress
+   * 只挂 onContextMenu 时，移动端长按照常触发 onContextMenu）。 */
+  function evOf(e, x, y, hit) {
+    return { x, y, target: hit ? hit.node : null,
+      pointerId: e.pointerId, pointerType: e.pointerType || 'mouse',
+      button: e.button ?? 0 };
+  }
+  function cancelLongPress() {
+    if (app._longPress) { clearTimeout(app._longPress.timer); app._longPress = null; }
+  }
+  function armLongPress(e, hit, x, y) {
+    cancelLongPress();
+    const owner = [...hit.path].reverse()
+      .find(nd => typeof nd.props.onLongPress === 'function');
+    if (!owner) return;
+    const delay = owner.props.longPressDelay ?? 500;
+    const lp = { hit, x, y, pointerId: e.pointerId,
+      pointerType: e.pointerType || 'mouse', timer: null };
+    lp.timer = setTimeout(() => {
+      if (app._longPress !== lp || app._destroyed) return;
+      app._longPress = null;
+      app._longPressFired = true;
+      /* 浏览器 contextmenu 可能迟到松手之后，一并抑制防重复 */
+      app._suppressContextMenuUntil = Date.now() + 700;
+      dispatch(app, hit, 'onLongPress',
+        { x, y, target: hit.node, pointerId: lp.pointerId,
+          pointerType: lp.pointerType, button: 0 });
+      app.repaint();
+    }, delay);
+    app._longPress = lp;
+  }
+  function isPrimary(e) { return (e.button ?? 0) === 0; }
+
   function onPointerDown(e) {
+    if (app._activePointerId !== null && e.pointerId !== app._activePointerId) return;
     const { x, y } = posOf(e);
     try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
-    const hit = app.root ? hitTest(app.root, x, y, []) : null;
+    const hit = hitTestTop(app, x, y);
+    /* Mac Ctrl+点击等价右键：挂了 onContextMenu 的节点不误触 click/长按 */
+    const ctrlMenu = e.ctrlKey && hit
+      && hit.path.some(nd => typeof nd.props.onContextMenu === 'function');
+    if (!isPrimary(e) || ctrlMenu) {
+      /* 右键/中键：只发 onPointerDown，不占用指针、不触发 click/长按 */
+      if (hit) dispatch(app, hit, 'onPointerDown', evOf(e, x, y, hit));
+      return;
+    }
+    app._activePointerId = e.pointerId;
     app._downHit = hit;
     app._downPos = { x, y };
     app._moved = false;
+    app._longPressFired = false;
     app._scrollables.forEach(l => { l.state.scrollVel = 0; });
     if (hit) {
       app.ui.pressedPath = hit.node.path;
@@ -2182,58 +2528,87 @@ function createApp(canvas, rootInput, options) {
           }
         }
       }
-      dispatch(app, hit, 'onPointerDown', { x, y, target: hit.node });
+      armLongPress(e, hit, x, y);
+      dispatch(app, hit, 'onPointerDown', evOf(e, x, y, hit));
     }
     app.repaint();
   }
   function onPointerMove(e) {
     const { x, y } = posOf(e);
-    if (app._downPos && Math.hypot(x - app._downPos.x, y - app._downPos.y) > 7) app._moved = true;
-    const drag = app._dragging;
-    if (drag && drag.kind === 'slider') { sliderSet(drag.node, x); return; }
-    if (drag && drag.kind === 'scroll') {
+    const pressed = app._activePointerId !== null
+      && e.pointerId === app._activePointerId;
+    if (pressed && app._downPos) {
+      const dist = Math.hypot(x - app._downPos.x, y - app._downPos.y);
+      if (dist > 7) app._moved = true;
+      if (dist > 10) cancelLongPress();
+    }
+    const drag = pressed ? app._dragging : null;
+    if (drag && drag.kind === 'slider') {
+      sliderSet(drag.node, x);
+    } else if (drag && drag.kind === 'scroll') {
+      if (app._moved) cancelLongPress(); /* 滚动拖拽开始，长按取消 */
       setScroll(app, drag.node, drag.startScroll - (y - drag.startY));
       const now = performance.now();
       drag.samples.push({ y, t: now });
       drag.samples = drag.samples.filter(s => now - s.t < 90);
       app.repaint();
-      return;
-    }
-    if (drag && drag.kind === 'thumb') {
+    } else if (drag && drag.kind === 'thumb') {
+      if (app._moved) cancelLongPress();
       const r = drag.node.rect;
       const contentH = contentHeightOf(drag.node);
       const thumbH = Math.max(36, r.h * r.h / contentH);
       setScroll(app, drag.node, drag.startScroll
         + (y - drag.startY) * (contentH - r.h) / Math.max(1, r.h - thumbH));
+    }
+    if (pressed) {
+      /* 捕获语义：move 发给按下路径，哪怕已移出节点 */
+      if (app._downHit) dispatch(app, app._downHit, 'onPointerMove', evOf(e, x, y, app._downHit));
       return;
     }
+    if (app._activePointerId !== null) return; /* 别的指针占用中 */
     if (e.pointerType === 'mouse' && app.root) {
-      const hit = hitTest(app.root, x, y, []);
+      const hit = hitTestTop(app, x, y);
+      if (hit) dispatch(app, hit, 'onPointerMove', evOf(e, x, y, hit));
       const newHover = hit ? hit.node.path : null;
       const rowNode = hit ? hit.path.find(nd => nd.path.includes('/row/')) : null;
       const newRow = rowNode ? rowNode.path : null;
       if (newHover !== app.ui.hoverPath || newRow !== app.ui.hoverRowPath) {
         app.ui.hoverPath = newHover;
         app.ui.hoverRowPath = newRow;
+        const clickable = hit && (typeof hit.node.props.onClick === 'function'
+          || typeof hit.node.props.onLongPress === 'function'
+          || typeof hit.node.props.onContextMenu === 'function');
         canvas.style.cursor = !hit ? 'default'
-          : ['Button', 'Switch', 'Slider', 'ScrollList', 'ScrollView'].includes(hit.node.type) ? 'pointer'
+          : ['Button', 'Switch', 'Slider', 'ScrollList', 'ScrollView'].includes(hit.node.type) || clickable ? 'pointer'
           : hit.node.type === 'Input' ? 'text' : 'default';
         app.repaint();
       }
     }
   }
-  function onPointerUp(e) {
+  function endPointer(e, cancelled) {
     const { x, y } = posOf(e);
+    if (!isPrimary(e)) {
+      const hit = hitTestTop(app, x, y);
+      if (hit) dispatch(app, hit, cancelled ? 'onPointerCancel' : 'onPointerUp',
+        evOf(e, x, y, hit));
+      return;
+    }
+    if (app._activePointerId !== null && e.pointerId !== app._activePointerId) return;
+    cancelLongPress();
     const drag = app._dragging;
-    if (drag && drag.kind === 'scroll' && app._moved) {
+    if (!cancelled && drag && drag.kind === 'scroll' && app._moved) {
       const s = drag.samples;
       if (s.length >= 2) {
         const first = s[0], last = s[s.length - 1];
         if (last.t > first.t) drag.node.state.scrollVel = -(last.y - first.y) / (last.t - first.t);
       }
     }
-    if (!app._moved && app._downHit && app.root) {
-      const hit = hitTest(app.root, x, y, []);
+    if (app._downHit) {
+      dispatch(app, app._downHit, cancelled ? 'onPointerCancel' : 'onPointerUp',
+        evOf(e, x, y, app._downHit));
+    }
+    if (!cancelled && !app._moved && !app._longPressFired && app._downHit && app.root) {
+      const hit = hitTestTop(app, x, y);
       if (hit && hit.node.path === app._downHit.node.path) {
         if (hit.node.type === 'Switch') {
           const next = !switchChecked(hit.node);
@@ -2241,13 +2616,37 @@ function createApp(canvas, rootInput, options) {
           if (typeof hit.node.props.onChange === 'function') hit.node.props.onChange(next);
           app.requestRender();
         }
-        dispatch(app, hit, 'onClick', { x, y, target: hit.node });
+        dispatch(app, hit, 'onClick', evOf(e, x, y, hit));
       }
     }
     app._dragging = null;
     app._downHit = null;
     app._downPos = null;
+    app._activePointerId = null;
+    app._longPressFired = false;
     app.ui.pressedPath = null;
+    app.repaint();
+  }
+  function onPointerUp(e) { endPointer(e, false); }
+  function onPointerCancel(e) { endPointer(e, true); }
+  function onContextMenu(e) {
+    const { x, y } = posOf(e);
+    const hit = hitTestTop(app, x, y);
+    if (!hit) return;
+    const hasMenu = hit.path.some(nd => typeof nd.props.onContextMenu === 'function');
+    const hasLongPress = hit.path.some(nd => typeof nd.props.onLongPress === 'function');
+    /* 挂了 onLongPress 时，移动端长按引发的 contextmenu 抑制掉，
+     * 免得和 onLongPress 重复触发（浏览器菜单照样阻止） */
+    if (hasLongPress && (app._longPress || app._longPressFired
+        || Date.now() < app._suppressContextMenuUntil)) {
+      e.preventDefault();
+      return;
+    }
+    if (!hasMenu) return; /* 没挂处理函数就不劫持浏览器默认菜单 */
+    e.preventDefault();
+    dispatch(app, hit, 'onContextMenu',
+      { x, y, target: hit.node, pointerId: e.pointerId,
+        pointerType: e.pointerType || 'mouse', button: 2 });
     app.repaint();
   }
   function onPointerLeave() {
@@ -2258,12 +2657,13 @@ function createApp(canvas, rootInput, options) {
   function onWheel(e) {
     const { x, y } = posOf(e);
     if (!app.root) return;
-    const hit = hitTest(app.root, x, y, []);
+    const hit = hitTestTop(app, x, y);
     if (!hit) return;
     let delta = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
     if (!delta) return;
     /* 嵌套链式消费：内层先滚，到边界后剩余 delta 传外层；
-     * 全部到边界则不 preventDefault，让页面自己滚。 */
+     * 全部到边界则不 preventDefault，让页面自己滚。浮层遮罩命中
+     * 时路径里没有滚动容器，滚轮自然被挡住。 */
     const chain = hit.path.filter(isScrollable).reverse();
     let consumed = false;
     for (const node of chain) {
@@ -2282,8 +2682,9 @@ function createApp(canvas, rootInput, options) {
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
-  canvas.addEventListener('pointercancel', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerCancel);
   canvas.addEventListener('pointerleave', onPointerLeave);
+  canvas.addEventListener('contextmenu', onContextMenu);
   canvas.addEventListener('wheel', onWheel, { passive: false });
 
   /* -------- 隐藏 input：键盘与 IME -------- */

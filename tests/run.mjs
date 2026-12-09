@@ -33,11 +33,15 @@ globalThis.document = {
   body: { appendChild() {} },
 };
 function fakeCanvas(w = 400, hgt = 600) {
+  const fills = [];   // ctx.fill() 时的 fillStyle 序列（断言绘制顺序）
+  const clips = { n: 0 };
   const ctx = new Proxy({}, {
     get: (t, k) => {
       if (k === 'measureText') return (s) => ({ width: String(s).length * 8 });
       if (k === 'createLinearGradient' || k === 'createRadialGradient')
         return () => ({ addColorStop() {} });
+      if (k === 'fill') return () => { fills.push(t.fillStyle); };
+      if (k === 'clip') return () => { clips.n++; };
       if (typeof t[k] !== 'undefined') return t[k];
       return () => {};
     },
@@ -48,6 +52,7 @@ function fakeCanvas(w = 400, hgt = 600) {
     removeChild(el) { el.parentNode = null; } };
   return {
     width: 0, height: 0, style: {}, _cbs: cbs, _attrs: {}, textContent: '',
+    _fills: fills, _clips: clips,
     parentNode: parent,
     setAttribute(k, v) { this._attrs[k] = String(v); },
     getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; },
@@ -100,7 +105,7 @@ function throws(fn, pattern, name) {
 }
 
 /* ---------- 版本与导出 ---------- */
-eq(VERSION, '1.2.1', '版本号');
+eq(VERSION, '1.3.0', '版本号');
 for (const n of ['createApp','render','signal','computed','effect','useSignal',
   'jsx','jsxs','h','Column','Row','View','Text','Button','Input',
   'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX',
@@ -592,6 +597,407 @@ throws(() => mount(() => h(Column, null, h(View, { offsetZ: 5 }))),
   ok(texts[0].rect.x + texts[0].rect.w <= stamp.rect.x + 1, '文本不溢出到邮票列');
   ok(stamp.rect.x + stamp.rect.w <= 400 - 16 + 1, '邮票列不被挤出容器');
   ok(texts[0].rect.h >= 44, '变高卡片高度随行数撑高');
+  app.destroy();
+}
+
+
+/* ---------- v1.3.0 浮层：absolute / fixed / zIndex ---------- */
+{
+  // 脱离流：不占父空间、不撑大父 intrinsic、兄弟位置不受影响
+  const app = mount(() => h(Column, { padding: 10, gap: 10 },
+    h(View, { height: 40, background: '#111' }),
+    h(View, { position: 'absolute', top: 5, right: 5, width: 60, height: 60, background: '#222' }),
+    h(View, { height: 40, background: '#333' })));
+  const [a, badge, b] = findAll(app.root, 'View');
+  eq(a.rect.y, 10, 'absolute 不影响前兄弟');
+  eq(b.rect.y, 10 + 40 + 10, 'absolute 不占 gap/流内空间');
+  eq(badge.rect.x, 400 - 5 - 60, 'absolute right 定位（基准=根）');
+  eq(badge.rect.y, 5, 'absolute top 定位');
+  app.destroy();
+}
+{
+  // intrinsic：父高度只算流内子节点
+  const app = mount(() => h(Column, { align: 'start' },
+    h(View, { width: 100, background: '#111' },
+      h(View, { height: 30 }),
+      h(View, { position: 'absolute', top: 0, left: 0, width: 50, height: 200 }))));
+  eq(findAll(app.root, 'View')[0].rect.h, 30, 'absolute 不撑大父 intrinsic 高');
+  app.destroy();
+}
+{
+  // 定位基准：最近 relative 祖先；left+right 拉伸；top+bottom 拉伸
+  const app = mount(() => h(Column, { padding: 20 },
+    h(View, { position: 'relative', height: 100, background: '#111' },
+      h(View, { position: 'absolute', left: 10, right: 30, top: 10, bottom: 20, background: '#222' }),
+      h(View, { position: 'absolute', right: -6, top: -6, width: 20, height: 20, background: '#333' }))));
+  const [, stretch, corner] = findAll(app.root, 'View');
+  eq(stretch.rect.x, 20 + 10, 'left+right 拉伸 x（相对 relative 祖先）');
+  eq(stretch.rect.w, 360 - 10 - 30, 'left+right 拉伸宽');
+  eq(stretch.rect.y, 20 + 10, 'top+bottom 拉伸 y');
+  eq(stretch.rect.h, 100 - 10 - 20, 'top+bottom 拉伸高');
+  eq(corner.rect.x, 20 + 360 + 6 - 20, '负 right 角标探出基准框');
+  eq(corner.rect.y, 20 - 6, '负 top 角标探出基准框');
+  app.destroy();
+}
+{
+  // 单边+内容尺寸；都不给贴左上；margin 生效（边定 margin 外框）
+  const app = mount(() => h(Column, null,
+    h(View, { position: 'relative', height: 200 },
+      h(View, { position: 'absolute', bottom: 10, right: 10, width: 50, height: 30 }),
+      h(View, { position: 'absolute', width: 50, height: 30 }),
+      h(View, { position: 'absolute', top: 0, left: 0, width: 50, height: 30, marginTop: 8, marginLeft: 6 }))));
+  const [, br, tl, mg] = findAll(app.root, 'View');
+  eq(br.rect.x, 400 - 10 - 50, 'right+width 定位');
+  eq(br.rect.y, 200 - 10 - 30, 'bottom+height 定位');
+  eq(tl.rect.x, 0, '都不给默认贴左');
+  eq(tl.rect.y, 0, '都不给默认贴上');
+  eq(mg.rect.x, 6, 'absolute marginLeft 生效');
+  eq(mg.rect.y, 8, 'absolute marginTop 生效');
+  app.destroy();
+}
+{
+  // 嵌套 absolute：内层以 absolute 父为基准
+  const app = mount(() => h(Column, null,
+    h(View, { position: 'absolute', left: 100, top: 100, width: 120, height: 80 },
+      h(View, { position: 'absolute', right: 4, bottom: 4, width: 20, height: 20 }))));
+  const inner = findAll(app.root, 'View')[1];
+  eq(inner.rect.x, 100 + 120 - 4 - 20, '嵌套 absolute 以父为基准 x');
+  eq(inner.rect.y, 100 + 80 - 4 - 20, '嵌套 absolute 以父为基准 y');
+  app.destroy();
+}
+{
+  // z 序绘制：默认流内 < absolute < 后写 absolute；zIndex 可跨越默认
+  const app = mount(() => h(Column, null,
+    h(View, { position: 'absolute', left: 0, top: 0, width: 100, height: 100, background: '#abs1' }),
+    h(View, { width: 100, height: 100, background: '#flow' }),
+    h(View, { position: 'absolute', left: 0, top: 0, width: 100, height: 100, background: '#abs2' })));
+  app.canvas._fills.length = 0;
+  app.repaint(); flushFrames(1);
+  const order = app.canvas._fills.filter(c => ['#flow', '#abs1', '#abs2'].includes(c));
+  eq(order.join(','), '#flow,#abs1,#abs2', '默认绘制序：流内在下、absolute 在上、后写在上');
+  app.destroy();
+}
+{
+  const app = mount(() => h(Column, null,
+    h(View, { width: 100, height: 100, background: '#flow', zIndex: 2 }),
+    h(View, { position: 'absolute', left: 0, top: 0, width: 100, height: 100, background: '#abs' }),
+    h(View, { position: 'absolute', left: 0, top: 0, width: 100, height: 100, background: '#neg', zIndex: -1 })));
+  app.canvas._fills.length = 0;
+  app.repaint(); flushFrames(1);
+  const order = app.canvas._fills.filter(c => ['#flow', '#abs', '#neg'].includes(c));
+  eq(order.join(','), '#neg,#abs,#flow', 'zIndex 跨越默认层（负沉底、流内 2 盖住默认 absolute）');
+  app.destroy();
+}
+{
+  // 命中逆绘制序：浮层挡下层；遮罩点外关闭、菜单上点击不穿透
+  let under = 0, mask = 0, menu = 0;
+  const open = signal(true);
+  const app = mount(() => h(Column, null,
+    h(Button, { height: 600, onClick: () => under++ }, '下层按钮'),
+    open.get() ? h(View, { position: 'fixed', left: 0, right: 0, top: 0, bottom: 0,
+      background: 'rgba(0,0,0,0.4)', zIndex: 10,
+      onClick: () => { mask++; open.set(false); } }) : null,
+    open.get() ? h(View, { position: 'fixed', left: 16, right: 16, bottom: 16, height: 120,
+      background: '#menu', zIndex: 11, onClick: () => menu++ }) : null));
+  clickAt(app, 200, 100);
+  eq(mask, 1, '点遮罩关闭');
+  eq(under, 0, '遮罩挡住下层按钮');
+  open.set(true); flushFrames();
+  clickAt(app, 200, 600 - 16 - 60);
+  eq(menu, 1, '点菜单命中菜单');
+  eq(mask, 1, '菜单点击不穿透到遮罩');
+  eq(under, 0, '菜单挡住下层');
+  app.destroy();
+}
+{
+  // ScrollView 内 absolute 随内容滚动；fixed 不跟滚
+  const app = mount(() => h(Column, null,
+    h(ScrollView, { height: 200 },
+      h(View, { height: 600 }),
+      h(View, { position: 'absolute', top: 500, left: 10, width: 50, height: 50 }),
+      h(View, { position: 'fixed', bottom: 10, right: 10, width: 50, height: 50 }))));
+  const [, abs, fixed] = findAll(app.root, 'View');
+  eq(abs.rect.y, 500, 'ScrollView 内 absolute 相对内容定位');
+  eq(fixed.rect.y, 600 - 10 - 50, 'fixed 相对根定位');
+  eq(findAll(app.root, 'ScrollView')[0]._contentH, 600, 'absolute/fixed 不计入 ScrollView 内容高');
+  const sv = findAll(app.root, 'ScrollView')[0];
+  sv.state.scrollY = 400; app.relayout(); flushFrames();
+  const [, abs2, fixed2] = findAll(app.root, 'View');
+  eq(abs2.rect.y, 100, 'absolute 随内容滚动');
+  eq(fixed2.rect.y, 600 - 10 - 50, 'fixed 不跟滚');
+  app.destroy();
+}
+{
+  // fixed 逃逸 clip：被 clip 的祖先裁不掉 fixed（绘制在根层、命中最先）
+  let fixedClicks = 0, underClicks = 0;
+  const app = mount(() => h(Column, null,
+    h(View, { clip: true, radius: 16, height: 100, background: '#card' },
+      h(View, { position: 'fixed', left: 0, top: 300, width: 100, height: 50,
+        background: '#toast', onClick: () => fixedClicks++ })),
+    h(Button, { height: 500, onClick: () => underClicks++ }, '下层')));
+  clickAt(app, 50, 320);
+  eq(fixedClicks, 1, 'fixed 逃逸祖先 clip 可命中');
+  eq(underClicks, 0, 'fixed 挡住下层');
+  app.destroy();
+}
+// 定位校验报错
+throws(() => mount(() => h(View, { position: 'absolut' })), /absolute/, 'position 拼错报错列合法值');
+throws(() => mount(() => h(View, { top: 10 })), /absolute/, '流内节点传 top 报错指路');
+throws(() => mount(() => h(View, { position: 'relative', top: 10 })), /offsetY/, 'relative 传 top 报错指 offsetX/Y');
+throws(() => mount(() => h(View, { position: 'absolute', left: 0, right: 0, width: 100 })),
+  /冲突/, 'left+right+width 冲突报错');
+throws(() => mount(() => h(View, { position: 'absolute', top: 0, bottom: 0, height: 100 })),
+  /冲突/, 'top+bottom+height 冲突报错');
+throws(() => mount(() => h(View, { position: 'absolute', flex: 1 })), /flex/, 'absolute 传 flex 报错');
+throws(() => mount(() => h(View, { position: 'fixed', alignSelf: 'center' })), /alignSelf/, 'fixed 传 alignSelf 报错');
+throws(() => mount(() => h(View, { zIndex: 'high' })), /zIndex/, 'zIndex 非数字报错');
+throws(() => mount(() => h(View, { position: 'absolute', top: '10px' })), /top/, 'top="10px" 报错');
+throws(() => mount(() => h(Column, { position: 'fixed' })), /根节点/, '根节点 fixed 报错');
+throws(() => mount(() => h(ScrollList, { height: 100, rowHeight: 50, items: [1],
+  renderItem: () => h(View, { position: 'absolute' }) })), /ScrollList/, 'ScrollList 行 absolute 报错');
+
+/* ---------- v1.3.0 clip 裁剪 ---------- */
+{
+  // clip 子节点：绘制调用 ctx.clip；命中裁剪（探出部分点不到、不挡下层）
+  let stripe = 0, under = 0;
+  const app = mount(() => h(Column, null,
+    h(Button, { height: 300, onClick: () => under++ }, '下层'),
+    h(View, { position: 'absolute', left: 0, top: 0, width: 200, height: 100,
+        clip: true, radius: 16, background: '#card' },
+      h(View, { position: 'absolute', left: 0, right: 0, top: 0, height: 6,
+        background: '#stripe', onClick: () => stripe++ }),
+      h(View, { position: 'absolute', left: 150, top: 60, width: 120, height: 80,
+        background: '#bleed', onClick: () => stripe++ }))));
+  ok(app.canvas._clips.n > 0, 'clip 容器绘制时调用 ctx.clip');
+  clickAt(app, 100, 3);
+  eq(stripe, 1, 'clip 内条纹可点');
+  clickAt(app, 240, 100); // bleed 探出卡片右侧的部分
+  eq(stripe, 1, 'clip 裁掉部分点不到');
+  eq(under, 1, 'clip 裁掉部分不挡下层');
+  clickAt(app, 2, 2); // 圆角外
+  eq(stripe, 1, '圆角外点不到条纹');
+  app.destroy();
+}
+{
+  // 嵌套 clip 叠加：内层探出外层裁剪区同样点不到
+  let inner = 0;
+  const app = mount(() => h(Column, null,
+    h(View, { clip: true, width: 150, height: 150, background: '#outer' },
+      h(View, { clip: true, width: 300, height: 100, background: '#innerbox' },
+        h(View, { position: 'absolute', left: 200, top: 10, width: 60, height: 40,
+          background: '#x', onClick: () => inner++ })))));
+  clickAt(app, 220, 30);
+  eq(inner, 0, '嵌套 clip：外层裁掉的内层子节点点不到');
+  app.destroy();
+}
+{
+  // 无 clip 时探出父框的子节点可点（画得出就点得到）
+  let badge = 0;
+  const app = mount(() => h(Column, { padding: 20 },
+    h(View, { position: 'relative', width: 100, height: 60, background: '#card' },
+      h(View, { position: 'absolute', right: -10, top: -10, width: 24, height: 24,
+        background: '#badge', onClick: () => badge++ }))));
+  clickAt(app, 20 + 100 + 2, 20 - 2);
+  eq(badge, 1, '无 clip 时探出角标可点');
+  app.destroy();
+}
+throws(() => mount(() => h(View, { overflow: 'hidden' })), /clip/, 'overflow="hidden" 报错指 clip');
+throws(() => mount(() => h(View, { clip: 'true' })), /clip/, 'clip="true" 报错');
+throws(() => mount(() => h(ScrollView, { height: 100, clip: true })), /clip/, 'ScrollView 传 clip 报错说明');
+throws(() => mount(() => h(Text, { clip: true }, 'x')), /clip/, 'Text 传 clip 报错');
+
+/* ---------- v1.3.0 手势：pointer up/move/cancel、右键 ---------- */
+{
+  // 事件对象字段 + 冒泡 + stopPropagation
+  const seen = [];
+  const app = mount(() => h(Column, { padding: 10,
+      onPointerDown: (e) => seen.push(['parent-down', e.x, e.y]) },
+    h(View, { width: 100, height: 60, background: '#x',
+      onPointerDown: (e) => { seen.push(['child-down', e.pointerType, e.pointerId, e.button]); e.stopPropagation(); },
+      onPointerUp: (e) => seen.push(['child-up', e.x, e.y]),
+      onClick: () => seen.push(['child-click']) })));
+  fire(app, 'pointerdown', { x: 30, y: 30, pointerType: 'touch', pointerId: 7 });
+  fire(app, 'pointerup', { x: 30, y: 30, pointerType: 'touch', pointerId: 7 });
+  eq(seen.map(s => s[0]).join(','), 'child-down,child-up,child-click', 'down/up/click 顺序与 stopPropagation');
+  eq(seen[0][1], 'touch', '事件带 pointerType');
+  eq(seen[0][2], 7, '事件带 pointerId');
+  eq(seen[0][3], 0, '事件带 button');
+  app.destroy();
+}
+{
+  // 捕获语义：按下后移出节点，move/up 仍发给按下路径；click 不触发（移动超阈值）
+  const seen = [];
+  const app = mount(() => h(Column, null,
+    h(View, { width: 80, height: 60, background: '#x',
+      onPointerMove: (e) => seen.push(['move', e.x]),
+      onPointerUp: () => seen.push(['up']),
+      onClick: () => seen.push(['click']) })));
+  fire(app, 'pointerdown', { x: 40, y: 30 });
+  fire(app, 'pointermove', { x: 300, y: 300 });
+  fire(app, 'pointerup', { x: 300, y: 300 });
+  eq(seen.map(s => s[0]).join(','), 'move,up', '捕获：移出后 move/up 仍到按下目标，无 click');
+  eq(seen[0][1], 300, 'move 事件坐标是当前指针位置');
+  app.destroy();
+}
+{
+  // hover move（没按下）发给当前命中
+  let moves = 0;
+  const app = mount(() => h(Column, null,
+    h(View, { width: 80, height: 60, background: '#x', onPointerMove: () => moves++ })));
+  fire(app, 'pointermove', { x: 40, y: 30 });
+  fire(app, 'pointermove', { x: 300, y: 300 });
+  eq(moves, 1, 'hover move 只发给命中节点');
+  app.destroy();
+}
+{
+  // pointercancel：发 onPointerCancel、不触发 click、长按取消
+  const seen = [];
+  const app = mount(() => h(Column, null,
+    h(View, { width: 80, height: 60, background: '#x',
+      onPointerCancel: () => seen.push('cancel'),
+      onClick: () => seen.push('click') })));
+  fire(app, 'pointerdown', { x: 40, y: 30 });
+  fire(app, 'pointercancel', { x: 40, y: 30 });
+  eq(seen.join(','), 'cancel', 'pointercancel 不触发 click');
+  app.destroy();
+}
+{
+  // 右键：onContextMenu 触发并阻止默认菜单；右键 down/up 不触发 click
+  let menu = 0, clicks = 0, prevented = 0;
+  const app = mount(() => h(Column, null,
+    h(View, { width: 200, height: 100, background: '#x',
+      onContextMenu: () => menu++, onClick: () => clicks++ })));
+  fire(app, 'pointerdown', { x: 50, y: 50, button: 2 });
+  fire(app, 'pointerup', { x: 50, y: 50, button: 2 });
+  eq(clicks, 0, '右键不触发 click');
+  fire(app, 'contextmenu', { x: 50, y: 50, preventDefault: () => prevented++ });
+  eq(menu, 1, '右键触发 onContextMenu');
+  eq(prevented, 1, 'onContextMenu 阻止浏览器默认菜单');
+  fire(app, 'contextmenu', { x: 350, y: 500, preventDefault: () => prevented++ });
+  eq(menu, 1, '空白处右键不触发');
+  eq(prevented, 1, '没挂 onContextMenu 的区域不劫持默认菜单');
+  app.destroy();
+}
+throws(() => mount(() => h(View, { onPointerUp: 'x' })), /onPointerUp/, 'onPointerUp 非函数报错');
+throws(() => mount(() => h(View, { onMouseDown: () => {} })), /onPointerDown/, 'onMouseDown 报错指 onPointerDown');
+throws(() => mount(() => h(View, { longPressDelay: 300 })), /onLongPress/, 'longPressDelay 无 onLongPress 报错');
+throws(() => mount(() => h(View, { onLongPress: () => {}, longPressDelay: -5 })),
+  /longPressDelay/, 'longPressDelay 负数报错');
+
+/* ---------- v1.3.0 长按（真实定时器，短延迟） ---------- */
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+{
+  // 到时立即触发（不等松手）；触发后松手无 click
+  let lp = 0, clicks = 0;
+  const app = mount(() => h(Column, null,
+    h(View, { width: 200, height: 100, background: '#x',
+      onLongPress: () => lp++, longPressDelay: 25,
+      onClick: () => clicks++ })));
+  fire(app, 'pointerdown', { x: 50, y: 50, pointerType: 'touch' });
+  await sleep(60);
+  eq(lp, 1, '长按到时立即触发（未松手）');
+  fire(app, 'pointerup', { x: 50, y: 50, pointerType: 'touch' });
+  eq(clicks, 0, '长按触发后松手无 click');
+  app.destroy();
+}
+{
+  // 松手取消：短按只触发 click
+  let lp = 0, clicks = 0;
+  const app = mount(() => h(Column, null,
+    h(View, { width: 200, height: 100, background: '#x',
+      onLongPress: () => lp++, longPressDelay: 40,
+      onClick: () => clicks++ })));
+  clickAt(app, 50, 50);
+  await sleep(70);
+  eq(lp, 0, '松手取消长按');
+  eq(clicks, 1, '短按正常 click');
+  app.destroy();
+}
+{
+  // 移动超 10px 取消
+  let lp = 0;
+  const app = mount(() => h(Column, null,
+    h(View, { width: 200, height: 100, background: '#x',
+      onLongPress: () => lp++, longPressDelay: 25 })));
+  fire(app, 'pointerdown', { x: 50, y: 50, pointerType: 'touch' });
+  fire(app, 'pointermove', { x: 50, y: 75, pointerType: 'touch' });
+  await sleep(60);
+  eq(lp, 0, '移动超阈值取消长按');
+  fire(app, 'pointerup', { x: 50, y: 75, pointerType: 'touch' });
+  app.destroy();
+}
+{
+  // 滚动拖拽取消：卡片在可滚 ScrollView 里，拖动滚动不误触长按
+  let lp = 0;
+  const app = mount(() => h(Column, null,
+    h(ScrollView, { height: 200 },
+      h(View, { height: 100, background: '#card',
+        onLongPress: () => lp++, longPressDelay: 25 }),
+      h(View, { height: 600 }))));
+  fire(app, 'pointerdown', { x: 100, y: 50, pointerType: 'touch' });
+  fire(app, 'pointermove', { x: 100, y: 42, pointerType: 'touch' }); // 8px：滚动已开始但未超长按移动阈值
+  await sleep(60);
+  eq(lp, 0, '滚动拖拽开始取消长按');
+  fire(app, 'pointerup', { x: 100, y: 42, pointerType: 'touch' });
+  app.destroy();
+}
+{
+  // 长按冒泡到祖先；移动端 contextmenu 不与长按重复
+  let child = 0, parent = 0, menu = 0;
+  const app = mount(() => h(Column, { onLongPress: () => parent++ },
+    h(View, { width: 200, height: 100, background: '#x',
+      onLongPress: () => child++, longPressDelay: 25,
+      onContextMenu: () => menu++ })));
+  fire(app, 'pointerdown', { x: 50, y: 50, pointerType: 'touch' });
+  fire(app, 'contextmenu', { x: 50, y: 50, pointerType: 'touch' });
+  await sleep(60);
+  eq(child, 1, '长按触发子节点');
+  eq(parent, 1, '长按冒泡到祖先');
+  eq(menu, 0, '长按期间 contextmenu 被抑制不重复');
+  fire(app, 'pointerup', { x: 50, y: 50, pointerType: 'touch' });
+  app.destroy();
+}
+{
+  // 内置控件不回退：Switch/Slider 在浮层里照常
+  let toggled = null, slid = null;
+  const app = mount(() => h(Column, null,
+    h(View, { position: 'fixed', left: 0, right: 0, bottom: 0, height: 160,
+        background: '#sheet', padding: 16, gap: 12 },
+      h(Switch, { checked: false, onChange: v => toggled = v }),
+      h(Slider, { min: 0, max: 100, value: 0, onChange: v => slid = v }))));
+  const sw = findAll(app.root, 'Switch')[0];
+  clickAt(app, sw.rect.x + 10, sw.rect.y + 16);
+  eq(toggled, true, 'fixed 浮层里 Switch 照常切换');
+  const sl = findAll(app.root, 'Slider')[0];
+  fire(app, 'pointerdown', { x: sl.rect.x + sl.rect.w - 12, y: sl.rect.y + 17 });
+  fire(app, 'pointerup', { x: sl.rect.x + sl.rect.w - 12, y: sl.rect.y + 17 });
+  eq(slid, 100, 'fixed 浮层里 Slider 照常拖拽');
+  app.destroy();
+}
+
+
+{
+  // Mac Ctrl+点击：走 contextmenu，不误触 click
+  let menu = 0, clicks = 0;
+  const app = mount(() => h(Column, null,
+    h(View, { width: 200, height: 100, background: '#x',
+      onContextMenu: () => menu++, onClick: () => clicks++ })));
+  fire(app, 'pointerdown', { x: 50, y: 50, ctrlKey: true });
+  fire(app, 'contextmenu', { x: 50, y: 50 });
+  fire(app, 'pointerup', { x: 50, y: 50, ctrlKey: true });
+  eq(menu, 1, 'Ctrl+点击触发 onContextMenu');
+  eq(clicks, 0, 'Ctrl+点击不误触 click');
+  app.destroy();
+}
+{
+  // absolute 拉伸宽的 wrap 文本按拉伸宽换行
+  const app = mount(() => h(Column, null,
+    h(View, { position: 'relative', height: 200 },
+      h(Text, { position: 'absolute', left: 10, right: 10, top: 10, wrap: true, size: 15 },
+        '这是一段足够长的文字用来验证 absolute 拉伸宽度下文本正确换行而不是溢出基准框，这是一段足够长的文字用来验证 absolute 拉伸宽度下文本正确换行'))));
+  const t = findAll(app.root, 'Text')[0];
+  eq(t.rect.w, 380, 'absolute Text 拉伸宽');
+  ok(t._lines.length > 1, 'absolute Text 按拉伸宽换行');
   app.destroy();
 }
 

@@ -54,6 +54,7 @@ export default {
 - [examples/todo.html](examples/todo.html) — 输入框（中文 IME）+ 1000 条虚拟滚动列表
 - [examples/flex-layout.html](examples/flex-layout.html) — flex / margin / flexShrink / justify 一次看全
 - [examples/scroll-view.html](examples/scroll-view.html) — ScrollView 混合内容一页滚 + 嵌套 ScrollList
+- [examples/overlays-gestures.html](examples/overlays-gestures.html) — 浮层与手势：absolute 角标、fixed 遮罩+底部菜单、Toast、clip、长按/右键、拖拽
 - [examples/clippup-home.html](examples/clippup-home.html) — 真实产品首页原型：剪贴汪「小狗邮差」首页（动画小狗、状态卡、航空信变高卡片、点按复制、长按菜单、Toast、设置页），验证库做产品界面的能力边界
 
 ## 组件 API
@@ -81,8 +82,7 @@ export default {
 - **width / height**：固定尺寸（数字，CSS 像素），是含 padding 的**外框总宽/总高**（border-box）。不传按内容测量：Column 里默认 stretch 占满父宽，Row 里默认内容宽、`flex={1}` 占剩余。根节点强制撑满 canvas，width/height 不生效。
 - **background / color**：颜色值，或主题 token：`bg / card / ink / sub / faint / accent / accent2 / accentInk / line / chip / rowHover / track / doneInk`，用 token 的颜色随深色主题过渡。
 - **radius / border / shadow**：圆角、描边、投影开关。
-- **onClick 等事件**：任何节点都能挂 `onClick / onPointerDown`，事件从目标向根冒泡，`e.stopPropagation()` 截停。没有 onPointerUp / 长按 / 右键事件（长按要自己用 onPointerDown + 定时器拼，见 clippup-home 示例）。
-- **offsetX / offsetY**：只挪绘制位置、不参与布局的偏移（可为负），邻居不动，命中测试跟随。动画位移、浮层错位靠它；没有 rotate/scale 变换 prop。
+- **offsetX / offsetY**：只挪绘制位置、不参与布局的偏移（可为负），邻居不动，命中测试跟随。动画位移靠它；没有 rotate/scale 变换 prop。事件见下面「手势事件」，浮层见「浮层与绝对定位」。
 
 ### 传错会报错，不静默
 
@@ -93,6 +93,54 @@ export default {
 - 尺寸/间距类不许负数（`width={-100}`、`gap={-50}` 报错）；margin、Slider 的 min/max/value 可以为负，opacity 超出 0~1 钳制。
 - 枚举拼错（`align="centre"`）报错并列出合法值。
 - 布尔 prop 只接受布尔（`checked="false"` 报错）。
+
+## 浮层与绝对定位（v1.3.0）
+
+`position` 四种模式，语义写死在这里：
+
+| position | 在流里？ | 定位基准 | 用途 |
+|---|---|---|---|
+| `static`（默认） | 是 | — | 普通排版 |
+| `relative` | 是 | 自己成为后代 absolute 的基准 | 给角标/浮层当锚点。**不做偏移**，传 `top/left` 会报错指路 `offsetX/offsetY` |
+| `absolute` | 否 | 最近的定位祖先（`relative/absolute/fixed`）的 border-box，没有则根节点 | 角标、卡片内浮层、贴边条纹 |
+| `fixed` | 否 | 根节点（canvas） | 遮罩、底部菜单、Toast、Dialog |
+
+```jsx
+<Column>  {/* 根节点撑满 canvas，浮层挂在它的孩子里 */}
+  <ScrollView flex={1}>{/* 内容 */}</ScrollView>
+  {menu && <View position="fixed" left={0} right={0} top={0} bottom={0} zIndex={10}
+                 background="rgba(58,42,30,0.45)" onClick={close} />}
+  {menu && <Column position="fixed" left={16} right={16} bottom={16} zIndex={11}
+                   background="card" radius={18} padding={16}>{/* 菜单 */}</Column>}
+</Column>
+```
+
+- **脱离流**：absolute/fixed 不占父空间、不参与 flex/gap/justify 分配、不撑大父的 intrinsic 尺寸；写 `flex/alignSelf` 会报错（不会生效就不许写）。
+- **边**：`top/right/bottom/left` 只在 absolute/fixed 合法（流内传了报错指路），数字、可为负（角标探出基准框）。边定的是 **margin 外框**的位置，margin 照常生效、border-box 在 margin 内侧。`left+right` 同时给 = 横向拉伸定宽，`top+bottom` = 纵向拉伸定高，再给 `width/height` 是冲突、报错；单边 + 内容/显式尺寸定位；一边都不给默认贴基准左上。`offsetX/offsetY` 在定位结果上继续叠加（菜单滑入动画靠它）。
+- **z 序只在同父兄弟间比较**（不做全局 z 序，免得命中/裁剪语义爆炸）：排序键 `(zIndex ?? 0, 是否脱离流, 文档顺序)`——默认流内在下、absolute/fixed 在上、后写的在上；显式 `zIndex` 可跨越默认（流内 `zIndex={2}` 盖住默认 absolute，`zIndex={-1}` 沉到流内之下）。父节点的子树作为整体参与上一层排序，子节点 zIndex 再大也跳不出父层。**fixed 是唯一例外**：它逃逸祖先 clip/offset/opacity 与滚动，在根层最后统一绘制、命中最先，fixed 之间按 `(zIndex, 出现顺序)` 全局排序。
+- **命中与绘制严格逆序**：浮层挡住下层。遮罩 = 全屏 fixed + 半透明 background + `onClick` 关闭，菜单是它的兄弟、zIndex 更高，点菜单不穿透、点遮罩关闭。没有 `pointerEvents`：节点 rect 内都会挡命中（写了会报错说明），Toast 这类不想挡点击的请缩小 rect。
+- **与滚动**：ScrollView 是定位边界——它内部的 absolute 相对**内容盒**定位、随内容滚动、被视口裁剪（哪怕外面有定位祖先也不逃出去）；不跟滚的浮层用 `fixed`，或把浮层挂到 ScrollView 外层。ScrollList 的行不能 absolute/zIndex（报错），行内 absolute 默认以行槽位为基准，行写 `relative` 则以行框为基准；行内 fixed 只在该行可见时存在。
+- 根节点不能 absolute/fixed（它撑满 canvas），写了报错。事件冒泡按组件树走（和 React Portal 一样），fixed 浮层里的点击会冒泡到它在树上的祖先，不想冒泡用 `stopPropagation()`。`Input/Slider/ScrollView` 本来就占满可用宽，absolute 只给单边时会占满剩余宽，定宽请写 `width`。
+
+## 手势事件（v1.3.0）
+
+任何节点都能挂，事件从目标向根冒泡，`e.stopPropagation()` 或 `return true` 截停。事件对象：`{ x, y, target, currentTarget, app, pointerId, pointerType, button, stopPropagation }`，坐标是画布 CSS 像素。
+
+- `onClick / onPointerDown / onPointerUp / onPointerMove / onPointerCancel`：指针捕获语义——按下后 move/up/cancel 一律发给**按下时的命中路径**（移出节点也发，和 `setPointerCapture` 一致）；没按下时的 mouse move 发给当前 hover 命中。拖拽（方块、滑杆式交互）靠 down 记起点 + move 跟随 + up 收尾。
+- `onLongPress`：库统一判定，不用自己拼定时器。按下时命中路径里最近的 `onLongPress` 节点决定时长（`longPressDelay`，默认 500ms；只传 delay 不传 handler 会报错），到时**立即触发**（不等松手）并冒泡；移动超 10px、松手、pointercancel、滚动拖拽真正开始都会取消；触发后本次松手不再触发 click。拖滚动不会误触长按/click。
+- `onContextMenu`：右键触发并阻止浏览器默认菜单（没挂 handler 的区域不劫持默认菜单）。右键 down/up 不触发 click/长按/滚动。移动端长按引发的浏览器 contextmenu 在挂了 `onLongPress` 时被抑制，不重复触发；只挂 `onContextMenu` 时移动端长按照常触发它。
+- 主键（button 0 / 触摸 / 笔）才触发 click、长按、滚动拖拽、Slider/Switch/Input 聚焦。单指针：第一根手指/鼠标占用期间，其它 pointerId 的事件忽略。没有双击事件（`onDoubleClick` 写了报错指路），需要自己在 onClick 里记时间间隔。
+
+## overflow 裁剪：clip（v1.3.0）
+
+容器 `Column/Row/View` 加 `clip`（布尔）：子节点绘制**和命中**都裁到容器圆角矩形（`radius` 生效），裁掉的部分点不到、也不挡下层。自己的 background/border/shadow 不被裁（shadow 在裁剪外、border 画在子节点之上）；嵌套 clip 叠加。absolute 子节点同样被祖先 clip 裁（哪怕定位基准在 clip 外），fixed 逃逸 clip。没有 `overflow` prop，写 `overflow="hidden"` 会报错指路 `clip`；ScrollView/ScrollList 本来就裁视口，传 `clip` 报错说明。没开 clip 的容器，探出父框的子节点照常绘制和命中——画得出来就点得到。
+
+```jsx
+<Column background="card" radius={16} border shadow clip>
+  <Row gap={0}>{/* 航空信条纹通栏贴顶边，圆角外被裁掉 */}</Row>
+  <Column padding={16}>{/* 卡片内容 */}</Column>
+</Column>
+```
 
 ## 滚动：ScrollView 与 ScrollList
 
@@ -172,7 +220,7 @@ function Puppy() {
 - **文字不能选中复制**，也没有查找、SEO——canvas 里只有像素。
 - **无障碍**：没有给屏幕阅读器的语义树，canvas 里的文字/按钮读屏读不到（Flutter Web 要为此额外维护一棵隐藏 DOM，这个库还没做，认真产品请慎用）。例外是输入框：承接 IME 的隐藏 input 是真 DOM 输入框，聚焦时读屏能读到它的可访问名称（`label`，没传用 `placeholder`）和已输入内容；canvas 元素本身带默认 `aria-label="Canvas 应用界面"`，可自行覆盖。
 - **输入框是单行**的，靠隐藏 input 承接 IME；多行编辑、富文本没有。
-- **布局是简化 Flexbox**：没有 flex-wrap、绝对定位（浮层靠负 margin + offset 硬凑，见 clippup-home 的 Toast/底部菜单）、百分比尺寸、overflow 裁剪（子节点会画出圆角外）、渐变/虚线边框（航空信条纹要一排小色块拼）。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
+- **布局是简化 Flexbox**：没有 flex-wrap、百分比尺寸、渐变/虚线边框（航空信条纹要一排小色块拼）。绝对定位/fixed 浮层、clip 裁剪、手势事件 v1.3.0 已补（见上文对应章节）；zIndex 只在同父兄弟间排序（fixed 除外），没有 pointerEvents、没有双击/键盘事件。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
 - **滚动只有纵向**：ScrollView / ScrollList 都不支持横向滚动；ScrollView 子节点全量布局，长等高列表请用虚拟化的 ScrollList。
 - **重渲染是整树展开**：signal 变化会重新跑一遍组件函数（只画可见行，列表不怕长），但别在组件函数里做重计算或副作用。
 - **迷你转译器**只覆盖常用 JSX 子集：不支持 TypeScript、正则字面量里别写 `<` 和引号。正式项目请用 esbuild/Vite 编译 JSX。
@@ -180,7 +228,7 @@ function Puppy() {
 ## 测试
 
 ```bash
-npm test   # node tests/run.mjs，canvas/document 桩环境，147 项断言
+npm test   # node tests/run.mjs，canvas/document 桩环境，234 项断言
 ```
 
 ## License

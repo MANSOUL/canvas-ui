@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>浮层与手势 · canvas-ui 示例</title>
+<style>
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:#f7f1e8; display:flex; flex-direction:column; align-items:center;
+         padding:24px 16px 40px; }
+  h1 { font-size:18px; color:#4a3728; margin:0 0 6px; }
+  p { color:#8a7460; font-size:14px; line-height:1.7; max-width:560px; margin:4px 0; }
+  canvas { width:min(420px,94vw); height:min(640px,84vh); border-radius:28px;
+           box-shadow:0 16px 48px rgba(90,60,30,.22); background:#fffaf2; margin-top:14px; }
+</style>
+</head>
+<body>
+<h1>浮层与手势（v1.3.0）</h1>
+<p>absolute 角标与定位、fixed 遮罩+底部菜单（点外关闭）、Toast、clip 裁圆角、
+长按 / 右键菜单、可拖拽方块（onPointerDown/Move/Up 捕获语义）。源码在本文件里，
+用库自带的 transformJSX 转译——双击打开或任意静态伺服即可。</p>
+<canvas id="app"></canvas>
+
+<script type="text/jsx" id="app-jsx">
+function App() {
+  const menu = useSignal(false);
+  const toast = useSignal('');
+  const log = useSignal('试试：长按或右键下面的卡片、拖橙色方块、点按钮弹 Toast');
+  const drag = useSignal({ x: 0, y: 0, dx: 0, dy: 0, on: false });
+  let toastTimer = 0;
+
+  function showToast(text) {
+    toast.set(text);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.set(''), 1800);
+  }
+
+  const d = drag.get();
+  return (
+    <Column padding={18} gap={14}>
+      <Text size={20} weight={700}>浮层与手势</Text>
+      <Text size={13} color="sub" wrap lineHeight={19}>{log.get()}</Text>
+
+      {/* clip：条纹通栏贴顶边，圆角外被裁掉 */}
+      <Column background="card" radius={16} border shadow clip
+              onLongPress={() => menu.set(true)}
+              onContextMenu={() => menu.set(true)}
+              onClick={() => log.set('短按是 click；长按 500ms 或右键出菜单')}>
+        <Row gap={0}>
+          {Array.from({ length: 24 }, (_, i) => (
+            <View key={i} flex={1} height={6}
+                  background={i % 2 ? '#3a6ea5' : '#e4572e'} />
+          ))}
+        </Row>
+        <Column padding={16} gap={6}>
+          <Text weight={700}>长按 / 右键我</Text>
+          <Text size={13} color="sub" wrap lineHeight={19}>
+            这张卡 clip 裁圆角，红蓝条纹贴顶边通栏。长按移动超 10px、
+            松手或开始滚动都会取消，不会误触。
+          </Text>
+        </Column>
+        {/* absolute 角标：探出卡片右上（卡片 clip 会裁掉探出部分，
+            所以角标放在 clip 外层容器里演示——见下面） */}
+      </Column>
+
+      {/* relative 作基准 + absolute 角标探出 */}
+      <View position="relative" background="chip" radius={14} padding={14}>
+        <Text size={14}>relative 容器 + absolute 角标（负边探出）</Text>
+        <View position="absolute" right={-8} top={-8} width={26} height={26}
+              radius={999} background="accent" align="center" justify="center">
+          <Text size={12} weight={700} color="#ffffff">3</Text>
+        </View>
+      </View>
+
+      {/* 拖拽：捕获语义，移出方块 move/up 仍发给它 */}
+      <View height={120} background="bg" radius={14} border>
+        <View width={64} height={64} radius={14} background="accent"
+              offsetX={16 + d.x} offsetY={16 + d.y}
+              onPointerDown={e => drag.set({ ...drag.peek(), on: true,
+                dx: e.x - drag.peek().x, dy: e.y - drag.peek().y })}
+              onPointerMove={e => {
+                const cur = drag.peek();
+                if (cur.on) drag.set({ ...cur, x: e.x - cur.dx, y: e.y - cur.dy });
+              }}
+              onPointerUp={() => { drag.set({ ...drag.peek(), on: false });
+                log.set('拖拽结束（onPointerUp 捕获语义）'); }}
+              onPointerCancel={() => drag.set({ ...drag.peek(), on: false })}
+              align="center" justify="center">
+          <Text color="#ffffff" weight={700}>拖我</Text>
+        </View>
+      </View>
+
+      <Button onClick={() => showToast('Toast 是 fixed，不随滚动')}>弹 Toast</Button>
+      <Spacer flex={1} />
+      <Text size={11} color="faint" align="center">
+        zIndex 只在同父兄弟间排序；fixed 在根层统一排序
+      </Text>
+
+      {menu.get()
+        ? <View position="fixed" left={0} right={0} top={0} bottom={0} zIndex={10}
+                background="rgba(58,42,30,0.45)"
+                onClick={() => menu.set(false)} />
+        : null}
+      {menu.get()
+        ? <Column position="fixed" left={16} right={16} bottom={16} zIndex={11}
+                  background="card" radius={18} border shadow padding={16} gap={10}>
+            <Text weight={700}>底部菜单</Text>
+            <Text size={13} color="sub">fixed 浮层，遮罩点外关闭，菜单点击不穿透。</Text>
+            <Row gap={10}>
+              <Button flex={1} height={40} onClick={() => {
+                menu.set(false); showToast('已执行');
+              }}>执行</Button>
+              <Button flex={1} height={40} variant="ghost"
+                      onClick={() => menu.set(false)}>取消</Button>
+            </Row>
+          </Column>
+        : null}
+      {toast.get()
+        ? <Row position="fixed" left={0} right={0} bottom={28} zIndex={20}
+               justify="center">
+            <View background="#3a2a1e" radius={999} paddingX={18} paddingY={10}>
+              <Text size={13} color="#fff4e6">{toast.get()}</Text>
+            </View>
+          </Row>
+        : null}
+    </Column>
+  );
+}
+</script>
+
+<script type="module">
+import * as UI from '../canvas-ui.js';
+const src = document.getElementById('app-jsx').textContent;
+const names = Object.keys(UI).filter((n) => n !== 'default');
+const App = new Function(...names, UI.transformJSX(src) + '; return App;')(
+  ...names.map((n) => UI[n]));
+UI.createApp(document.querySelector('#app'), App);
+</script>
+</body>
+</html>
