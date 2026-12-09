@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>剪贴汪首页原型 · canvas-ui 示例</title>
+<style>
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:#f7f1e8; display:flex; flex-direction:column; align-items:center;
+         padding:24px 16px 40px; }
+  h1 { font-size:18px; color:#4a3728; margin:0 0 6px; }
+  p { color:#8a7460; font-size:14px; line-height:1.7; max-width:560px; margin:4px 0; }
+  canvas { width:min(400px,94vw); height:min(760px,86vh); border-radius:28px;
+           box-shadow:0 16px 48px rgba(90,60,30,.22); background:#fffaf2; margin-top:14px; }
+  .controls { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-top:16px; }
+  .controls button { font:inherit; font-size:14px; padding:8px 16px; border-radius:999px;
+    border:1px solid #e3d2bd; background:#fffaf2; color:#4a3728; cursor:pointer; }
+  .controls button:hover { background:#ffe9d6; }
+</style>
+</head>
+<body>
+<h1>剪贴汪首页原型（canvas-ui 实现）</h1>
+<p>验证这个库能不能做真实产品首页：小狗邮差动画（叼信跑 / 睡觉 Zzz / 担心 / 庆祝）、
+状态卡、航空信变高卡片列表、点按复制、长按菜单、设置页、Toast——全是 canvas 画的，假数据真交互。
+点一条信件会真的复制到你的剪贴板（图片条目复制图片）。</p>
+<canvas id="app"></canvas>
+<div class="controls">
+  <button onclick="__clippup.arrive()">📬 新条目到达</button>
+  <button onclick="__clippup.sync()">🐕 模拟同步</button>
+  <button onclick="__clippup.failSync()">⚠️ 同步失败</button>
+  <button onclick="__clippup.toIdle()">💤 回到空闲</button>
+</div>
+<p>动画用 v1.2.0 新增的 useFrame / useAnimatedValue / offsetX/offsetY。
+撞到的库缺口清单见仓库 goals 笔记 clippup-home-gap-report-2026-12-09.md。</p>
+
+<script type="text/jsx" id="app-jsx">
+// 剪贴汪首页原型（假数据，交互真）——验证 canvas-ui 能否实现真实产品首页
+const POSES = {
+  idle: ASSETS + 'pose-sleeping.webp',
+  syncing: ASSETS + 'pose-running.webp',
+  error: ASSETS + 'pose-puzzled.webp',
+  celebrate: ASSETS + 'pose-happy.webp',
+};
+const STATUS_TEXT = {
+  idle: ['小狗在打盹', '已同步 · 3 台设备在线'],
+  syncing: ['小狗叼着信在跑…', '正在同步到你的其他设备'],
+  error: ['小狗有点担心', '同步失败：连不上服务器（模拟），点重试'],
+  celebrate: ['新信件送到啦！', '来自 Windows 电脑 · 刚刚'],
+};
+let nextId = 100;
+const SAMPLE_NEW = [
+  '会议纪要：周五下午三点过 ClipPup 的 HTTPS 方案，域名备案下来就接。',
+  'https://github.com/MANSOUL/canvas-ui',
+  '记得把演示用的假数据换成真接口，token 走 per-device 的那套。',
+];
+
+function Stripe() {
+  const cells = [];
+  for (let i = 0; i < 28; i++) {
+    cells.push(<View key={i} flex={1} height={6} background={i % 2 ? '#3a6ea5' : '#e4572e'} />);
+  }
+  return <Row gap={0}>{cells}</Row>;
+}
+
+function Chip(props) {
+  return (
+    <View background="chip" radius={999} paddingX={9} paddingY={3}>
+      <Text size={11} color="sub">{props.children}</Text>
+    </View>
+  );
+}
+
+function LetterCard(props) {
+  const item = props.item;
+  const copied = props.copiedId === item.id;
+  return (
+    <Column background="card" radius={16} border={copied ? 'accent' : true}
+            borderWidth={copied ? 2 : 1} shadow padding={0} gap={0}
+            onPointerDown={() => props.onPressStart(item)}
+            onClick={() => props.onTap(item)}>
+      <View paddingX={10} paddingTop={8}><Stripe /></View>
+      <Column paddingX={16} paddingTop={10} paddingBottom={12} gap={8}>
+        <Row align="start" gap={10}>
+          <Column flex={1} gap={6}>
+            {item.kind === 'image'
+              ? <Image src={ASSETS + 'spot-parcel.webp'} height={130} radius={12} fit="cover" />
+              : <Text wrap size={15} lineHeight={22} mono={item.kind === 'code'}>{item.text}</Text>}
+            <Row gap={6} align="center">
+              <Chip>{item.from}</Chip>
+              <Text size={11} color="faint">{item.time}</Text>
+              <Spacer flex={1} />
+              <Text size={11} color={copied ? 'accent' : 'faint'}>
+                {copied ? '已复制 ✓' : '点按复制 · 长按菜单'}
+              </Text>
+            </Row>
+          </Column>
+          <Column width={44} gap={2} align="center">
+            <View width={40} height={48} radius={4} border padding={4} background="bg">
+              <Paw size={30} />
+            </View>
+            <Text size={9} color="faint">CLIPPUP</Text>
+          </Column>
+        </Row>
+      </Column>
+    </Column>
+  );
+}
+
+function App() {
+  const app = useApp();
+  const status = useSignal('idle');
+  const page = useSignal('home');
+  const items = useSignal([
+    { id: 1, kind: 'text', from: 'Windows 电脑', time: '10:42', text: '下午把 canvas-ui 的 ScrollView 示例发给同事看看，顺便问问他们对自绘 UI 的看法。' },
+    { id: 2, kind: 'image', from: '三星手机', time: '10:31', text: '[图片]' },
+    { id: 3, kind: 'text', from: 'Mac', time: '09:58', text: '短的。' },
+    { id: 4, kind: 'code', from: 'Windows 电脑', time: '09:47', text: 'git commit -m "feat: ScrollView 通用滚动容器"' },
+    { id: 5, kind: 'text', from: 'iPhone', time: '09:12', text: '这是一条比较长的剪贴内容，用来验证变高卡片：剪贴汪的历史条目长短不一，短的只有几个字，长的能有好几行。信件卡片要能自己撑高，列表滚动时也不能跳。航空信的红蓝条纹、右上角的邮票、来源设备和时间，这些都是小狗邮差首页的标志性元素。' },
+    { id: 6, kind: 'text', from: 'Mac', time: '昨天 23:05', text: 'https://example.com/a/very/long/url/that/should/wrap/or/ellipsize/nicely' },
+    { id: 7, kind: 'text', from: '三星手机', time: '昨天 21:40', text: '晚饭吃饺子' },
+  ]);
+  const copiedId = useSignal(0);
+  const toast = useSignal('');
+  const toastY = useAnimatedValue(70);
+  const toastO = useAnimatedValue(0);
+  const sheetItem = useSignal(null);
+  const clock = useSignal(0);
+  let toastTimer = 0;
+  let pressTimer = 0;
+  let suppressClickUntil = 0;
+
+  // 连续动画靠 useFrame 推进一个时钟 signal，姿势参数在渲染时算
+  useFrame((dt, now) => { clock.set(now); });
+
+  function showToast(text) {
+    toast.set(text);
+    toastY.set(70); toastO.set(0);
+    toastY.animateTo(0, { duration: 260, easing: 'spring' });
+    toastO.animateTo(1, { duration: 180 });
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastY.animateTo(70, { duration: 220, easing: 'easeIn' });
+      toastO.animateTo(0, { duration: 200, onDone: () => toast.set('') });
+    }, 1800);
+  }
+  function copyItem(item) {
+    const done = () => {
+      copiedId.set(item.id);
+      showToast(item.kind === 'image' ? '图片已复制，去粘贴吧' : '已复制到剪贴板');
+      setTimeout(() => { if (copiedId.peek() === item.id) copiedId.set(0); }, 1600);
+    };
+    const fail = () => showToast('复制失败：浏览器不允许（需要 HTTPS 或用户手势）');
+    if (item.kind === 'image') {
+      fetch(ASSETS + 'spot-parcel.webp').then(r => r.blob()).then(blob =>
+        createImageBitmap(blob)).then(bmp => {
+          const c = document.createElement('canvas');
+          c.width = bmp.width; c.height = bmp.height;
+          c.getContext('2d').drawImage(bmp, 0, 0);
+          return new Promise(res => c.toBlob(res, 'image/png'));
+        }).then(png => navigator.clipboard.write(
+          [new ClipboardItem({ 'image/png': png })])).then(done, fail);
+    } else if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(item.text).then(done, fail);
+    } else fail();
+  }
+  function onTap(item) {
+    if (Date.now() < suppressClickUntil) return;
+    copyItem(item);
+  }
+  function onPressStart(item) {
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => {
+      suppressClickUntil = Date.now() + 600;
+      sheetItem.set(item);
+    }, 550);
+  }
+  function arrive() {
+    const text = SAMPLE_NEW[nextId % SAMPLE_NEW.length];
+    items.set([{ id: nextId++, kind: 'text', from: 'Windows 电脑', time: '刚刚', text },
+               ...items.peek()]);
+    status.set('celebrate');
+    app.burst(110, 150);
+    showToast('新条目到达，已同步到本机');
+    setTimeout(() => { if (status.peek() === 'celebrate') status.set('idle'); }, 2200);
+  }
+  function sync() {
+    status.set('syncing');
+    setTimeout(() => {
+      if (status.peek() === 'syncing') { status.set('idle'); showToast('同步完成 ✓'); }
+    }, 2400);
+  }
+  function failSync() { status.set('error'); }
+  function toIdle() { status.set('idle'); }
+  globalThis.__clippup = { arrive, sync, failSync, toIdle };
+
+  const t = clock.get() / 1000;
+  const st = status.get();
+  // 小狗姿势动画：跳跃高度 lift（px），阴影随之缩小变淡
+  let lift = 0, runX = 0;
+  if (st === 'celebrate') lift = Math.abs(Math.sin(t * 7)) * 26;
+  else if (st === 'syncing') { lift = Math.abs(Math.sin(t * 11)) * 9; runX = Math.sin(t * 3.2) * 16; }
+  else if (st === 'idle') lift = Math.sin(t * 1.6) * 2.5;
+  else lift = Math.sin(t * 2.4) * 1.5;
+  const shadowW = 92 - lift * 1.5;
+  const zzzCycle = (t % 2.6) / 2.6;
+
+  if (page.get() === 'settings') {
+    return (
+      <Column padding={20} gap={14}>
+        <Row align="center" gap={10}>
+          <Button variant="ghost" height={36} padX={14} onClick={() => page.set('home')}>‹ 返回</Button>
+          <Text size={20} weight={700}>设置</Text>
+        </Row>
+        <Column background="card" radius={16} border padding={16} gap={12}>
+          <Row align="center" gap={10}>
+            <Column flex={1} gap={2}>
+              <Text weight={600}>深色模式</Text>
+              <Text size={12} color="sub">主题色逐帧插值过渡</Text>
+            </Column>
+            <Switch checked={darkSig.get()} onChange={v => darkSig.set(v)} />
+          </Row>
+          <Row align="center" gap={10}>
+            <Column flex={1} gap={2}>
+              <Text weight={600}>我的设备</Text>
+              <Text size={12} color="sub">Windows 电脑 · Mac · 三星手机 · iPhone</Text>
+            </Column>
+            <Text color="faint">›</Text>
+          </Row>
+          <Row align="center" gap={10}>
+            <Column flex={1} gap={2}>
+              <Text weight={600}>隐私与数据</Text>
+              <Text size={12} color="sub">端到端加密，服务器只存密文</Text>
+            </Column>
+            <Text color="faint">›</Text>
+          </Row>
+        </Column>
+        <Text size={12} color="faint" wrap lineHeight={19}>
+          这一页是条件渲染硬切的：库没有导航栈、没有页面转场动画，
+          返回手势/系统返回键也无从接起——原型里只能这样。
+        </Text>
+      </Column>
+    );
+  }
+
+  const sheet = sheetItem.get();
+  return (
+    <Column padding={16} gap={12}>
+      <Row align="center" gap={10}>
+        <Paw size={34} />
+        <Column gap={1}>
+          <Text size={19} weight={700}>剪贴汪</Text>
+          <Text size={11} color="sub">小狗邮差 · 四台设备</Text>
+        </Column>
+        <Spacer flex={1} />
+        <Button variant="ghost" height={36} padX={14} onClick={() => page.set('settings')}>⚙ 设置</Button>
+      </Row>
+
+      <Row background={st === 'error' ? '#fde8e0' : 'card'} radius={18} border shadow
+           padding={14} gap={12} align="center">
+        <Column width={150} height={118} align="center" justify="end" gap={0}>
+          {st === 'idle'
+            ? <Text size={15} weight={700} color="sub" offsetX={44}
+                    offsetY={-6 - zzzCycle * 20} opacity={1 - zzzCycle}>Z z z</Text>
+            : <Text size={15} opacity={0}> </Text>}
+          <Image src={POSES[st]} width={140} height={86} fit="contain"
+                 offsetX={runX} offsetY={-lift} />
+          <View width={shadowW} height={10} radius={999} background="#000000"
+                opacity={0.16 - lift * 0.003} />
+        </Column>
+        <Column flex={1} gap={6}>
+          <Text size={17} weight={700}>{STATUS_TEXT[st][0]}</Text>
+          <Text size={13} color="sub" wrap lineHeight={19}>{STATUS_TEXT[st][1]}</Text>
+          {st === 'error'
+            ? <Button height={34} padX={16} alignSelf="start"
+                      onClick={sync}>重试同步</Button>
+            : <Row gap={6}>
+                <Chip>端到端加密</Chip>
+                <Chip>{items.get().length} 封信</Chip>
+              </Row>}
+        </Column>
+      </Row>
+
+      <ScrollView flex={1} gap={12} paddingBottom={4}>
+        {items.get().map(item => (
+          <LetterCard key={item.id} item={item} copiedId={copiedId.get()}
+                      onTap={onTap} onPressStart={onPressStart} />
+        ))}
+        <Text size={11} color="faint" align="center">
+          — 邮箱到底了 · 历史保留 30 天 / 100 条 —
+        </Text>
+      </ScrollView>
+
+      {sheet
+        ? <Column background="card" radius={18} border shadow padding={16} gap={10}
+                  marginTop={-196} height={184}>
+            <Text weight={700}>这封信</Text>
+            <Text size={13} color="sub" wrap lineHeight={19}>
+              {sheet.kind === 'image' ? '[图片条目]' : sheet.text}
+            </Text>
+            <Row gap={10}>
+              <Button flex={1} height={40} onClick={() => {
+                items.set(items.peek().filter(i => i.id !== sheet.id));
+                sheetItem.set(null); showToast('已删除这条');
+              }}>删除</Button>
+              <Button flex={1} height={40} variant="ghost" onClick={() => {
+                items.set([sheet, ...items.peek().filter(i => i.id !== sheet.id)]);
+                sheetItem.set(null); showToast('已移到最前');
+              }}>置顶</Button>
+              <Button flex={1} height={40} variant="ghost"
+                      onClick={() => sheetItem.set(null)}>取消</Button>
+            </Row>
+          </Column>
+        : null}
+
+      {toast.get()
+        ? <Row justify="center" height={0}>
+            <View background="#3a2a1e" radius={999} paddingX={18} paddingY={10}
+                  offsetY={toastY.get() - 64} opacity={toastO.get()}>
+              <Text size={13} color="#fff4e6">{toast.get()}</Text>
+            </View>
+          </Row>
+        : null}
+    </Column>
+  );
+}
+
+</script>
+
+<script type="module">
+import * as UI from '../canvas-ui.js';
+const darkSig = UI.signal(false);
+const ASSETS = 'assets/';
+const src = document.getElementById('app-jsx').textContent;
+const names = Object.keys(UI).filter((n) => n !== 'default');
+const App = new Function(...names, 'darkSig', 'ASSETS',
+  UI.transformJSX(src) + '; return App;')(
+  ...names.map((n) => UI[n]), darkSig, ASSETS);
+UI.createApp(document.querySelector('#app'), App, { dark: darkSig });
+</script>
+</body>
+</html>

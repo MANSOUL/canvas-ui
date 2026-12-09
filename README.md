@@ -54,6 +54,7 @@ export default {
 - [examples/todo.html](examples/todo.html) — 输入框（中文 IME）+ 1000 条虚拟滚动列表
 - [examples/flex-layout.html](examples/flex-layout.html) — flex / margin / flexShrink / justify 一次看全
 - [examples/scroll-view.html](examples/scroll-view.html) — ScrollView 混合内容一页滚 + 嵌套 ScrollList
+- [examples/clippup-home.html](examples/clippup-home.html) — 真实产品首页原型：剪贴汪「小狗邮差」首页（动画小狗、状态卡、航空信变高卡片、点按复制、长按菜单、Toast、设置页），验证库做产品界面的能力边界
 
 ## 组件 API
 
@@ -80,7 +81,8 @@ export default {
 - **width / height**：固定尺寸（数字，CSS 像素），是含 padding 的**外框总宽/总高**（border-box）。不传按内容测量：Column 里默认 stretch 占满父宽，Row 里默认内容宽、`flex={1}` 占剩余。根节点强制撑满 canvas，width/height 不生效。
 - **background / color**：颜色值，或主题 token：`bg / card / ink / sub / faint / accent / accent2 / accentInk / line / chip / rowHover / track / doneInk`，用 token 的颜色随深色主题过渡。
 - **radius / border / shadow**：圆角、描边、投影开关。
-- **onClick 等事件**：任何节点都能挂 `onClick / onPointerDown`，事件从目标向根冒泡，`e.stopPropagation()` 截停。
+- **onClick 等事件**：任何节点都能挂 `onClick / onPointerDown`，事件从目标向根冒泡，`e.stopPropagation()` 截停。没有 onPointerUp / 长按 / 右键事件（长按要自己用 onPointerDown + 定时器拼，见 clippup-home 示例）。
+- **offsetX / offsetY**：只挪绘制位置、不参与布局的偏移（可为负），邻居不动，命中测试跟随。动画位移、浮层错位靠它；没有 rotate/scale 变换 prop。
 
 ### 传错会报错，不静默
 
@@ -138,12 +140,39 @@ function App() {
 
 `createApp(canvas, App, options)` 的 options：`dark` 传 `signal<boolean>` 控制深色主题（颜色逐帧插值）；`onStats` 每 600ms 回调 `{fps, paints, visibleRows}`；`background` 画布底色。返回的 app 有 `destroy() / repaint() / burst(x, y) / stats`。别名 `render(App, canvas)` 也可用。
 
+## 动画（v1.2.0）
+
+两个 hook + 绘制偏移，够做产品级动效的最小集：
+
+```jsx
+import { useFrame, useAnimatedValue, Image, View, Column } from './canvas-ui.js'
+
+function Puppy() {
+  const clock = useSignal(0)
+  useFrame((dt, now) => clock.set(now))        // 连续动画：每帧回调，组件消失自动注销
+  const lift = Math.abs(Math.sin(clock.get() / 140)) * 24
+  const toastY = useAnimatedValue(70)          // 补间动画：数值 signal + animateTo
+  // toastY.animateTo(0, { duration: 260, easing: 'spring', onDone })
+  return (
+    <Column align="center">
+      <Image src="pup.webp" width={140} height={86} fit="contain" offsetY={-lift} />
+      <View width={92 - lift * 1.5} height={10} radius={999}
+            background="#000" opacity={0.16 - lift * 0.003} />
+    </Column>
+  )
+}
+```
+
+- `useFrame(cb)`：`cb(dtMs, nowMs)` 每帧调用；组件从树上消失后自动注销，不用手动清理。
+- `useAnimatedValue(initial)`：返回带 `get/peek/set/subscribe` 的数值 signal，另有 `animateTo(target, {duration, easing, onDone})`、`stop()`、`animating`。easing 内置 `linear / easeOut / easeIn / easeInOut / spring`（轻微过冲），也可传函数；传错当场报错。系统开了「减少动态效果」时 animateTo 直接跳到终点。
+- 动画值变化走 signal → **整棵组件树每帧重新展开 + 布局**。原型/产品首页规模（几百节点）没问题（剪贴汪原型桩环境约 6ms/帧）；几千节点别这么玩。没有布局动画（FLIP）、没有 rotate/scale、没有手势驱动的物理动画。
+
 ## 已知限制（如实写）
 
 - **文字不能选中复制**，也没有查找、SEO——canvas 里只有像素。
 - **无障碍**：没有给屏幕阅读器的语义树，canvas 里的文字/按钮读屏读不到（Flutter Web 要为此额外维护一棵隐藏 DOM，这个库还没做，认真产品请慎用）。例外是输入框：承接 IME 的隐藏 input 是真 DOM 输入框，聚焦时读屏能读到它的可访问名称（`label`，没传用 `placeholder`）和已输入内容；canvas 元素本身带默认 `aria-label="Canvas 应用界面"`，可自行覆盖。
 - **输入框是单行**的，靠隐藏 input 承接 IME；多行编辑、富文本没有。
-- **布局是简化 Flexbox**：没有 flex-wrap、绝对定位、百分比尺寸。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
+- **布局是简化 Flexbox**：没有 flex-wrap、绝对定位（浮层靠负 margin + offset 硬凑，见 clippup-home 的 Toast/底部菜单）、百分比尺寸、overflow 裁剪（子节点会画出圆角外）、渐变/虚线边框（航空信条纹要一排小色块拼）。margin 相邻不折叠；flexShrink 默认 0。文字换行按字符切，不做复杂断行规则。
 - **滚动只有纵向**：ScrollView / ScrollList 都不支持横向滚动；ScrollView 子节点全量布局，长等高列表请用虚拟化的 ScrollList。
 - **重渲染是整树展开**：signal 变化会重新跑一遍组件函数（只画可见行，列表不怕长），但别在组件函数里做重计算或副作用。
 - **迷你转译器**只覆盖常用 JSX 子集：不支持 TypeScript、正则字面量里别写 `<` 和引号。正式项目请用 esbuild/Vite 编译 JSX。
@@ -151,7 +180,7 @@ function App() {
 ## 测试
 
 ```bash
-npm test   # node tests/run.mjs，canvas/document 桩环境，111 项断言
+npm test   # node tests/run.mjs，canvas/document 桩环境，143 项断言
 ```
 
 ## License

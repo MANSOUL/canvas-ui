@@ -2,7 +2,7 @@
 // 用 canvas/document 桩挂载真实库代码，断言节点 rect 与报错行为。
 import * as UI from '../canvas-ui.js';
 const { createApp, h, jsx, Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView,
-        signal, computed, effect, useSignal, transformJSX, VERSION } = UI;
+        signal, computed, effect, useSignal, useFrame, useAnimatedValue, transformJSX, VERSION } = UI;
 
 /* ---------- 浏览器环境桩 ---------- */
 let rafQueue = [];
@@ -100,10 +100,11 @@ function throws(fn, pattern, name) {
 }
 
 /* ---------- 版本与导出 ---------- */
-eq(VERSION, '1.1.1', '版本号');
+eq(VERSION, '1.2.0', '版本号');
 for (const n of ['createApp','render','signal','computed','effect','useSignal',
   'jsx','jsxs','h','Column','Row','View','Text','Button','Input',
-  'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX'])
+  'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX',
+  'useFrame','useAnimatedValue'])
   ok(typeof UI[n] === 'function', '导出 ' + n);
 
 ok(UI.Fragment !== undefined, '导出 Fragment');
@@ -516,6 +517,66 @@ function SpacerShim() { return null; }
 }
 throws(() => mount(() => h(Column, null, h(Input, { label: {} }))),
   /label/, 'Input label 非字符串报错');
+
+/* ---------- v1.2.0 动画：useFrame / useAnimatedValue / offset ---------- */
+{
+  // useFrame 每帧回调；组件消失后自动注销
+  let frames = 0;
+  const show = signal(true);
+  function Ticker() { useFrame(() => { frames++; }); return h(Text, null, 'tick'); }
+  const app = mount(() => h(Column, null, show.get() ? h(Ticker) : h(Text, null, 'gone')));
+  const before = frames;
+  flushFrames(5);
+  ok(frames > before, 'useFrame 每帧被调用');
+  show.set(false); flushFrames(2);
+  const afterHide = frames;
+  flushFrames(5);
+  eq(frames, afterHide, '组件消失后 useFrame 自动注销');
+  app.destroy();
+}
+{
+  // useAnimatedValue：animateTo 补间到终点 + onDone；stop 停住
+  let avRef = null, done = 0;
+  function Box() {
+    const y = useAnimatedValue(0); avRef = y;
+    return h(View, { width: 50, height: 50, offsetY: y.get(), background: 'card' });
+  }
+  const app = mount(() => h(Column, { padding: 10 }, h(Box)));
+  avRef.animateTo(100, { duration: 160, easing: 'linear', onDone: () => done++ });
+  ok(avRef.animating, 'animateTo 后 animating=true');
+  flushFrames(20);
+  eq(avRef.peek(), 100, '补间到达终点');
+  eq(done, 1, 'onDone 调用一次');
+  ok(!avRef.animating, '结束后 animating=false');
+  avRef.animateTo(0, { duration: 10000, easing: 'linear' });
+  flushFrames(3); avRef.stop();
+  const stoppedAt = avRef.peek();
+  flushFrames(5);
+  eq(avRef.peek(), stoppedAt, 'stop 后数值不再变化');
+  avRef.set(42); eq(avRef.peek(), 42, 'set 直接跳值');
+  throws(() => avRef.animateTo(1, { easing: 'bounce' }), /easing/, '未知 easing 报错列合法值');
+  throws(() => avRef.animateTo(1, { duration: -5 }), /duration/, '负 duration 报错');
+  throws(() => avRef.animateTo(1, { delay: 10 }), /未知 option/, '未知 option 报错');
+  app.destroy();
+}
+{
+  // offsetX/offsetY：不参与布局（邻居不动），命中跟随偏移
+  let clicks = 0;
+  const app = mount(() => h(Column, { padding: 0, gap: 0 },
+    h(Button, { height: 40, offsetY: 100, onClick: () => clicks++ }, '挪走的按钮'),
+    h(Text, { height: 20 }, '邻居')));
+  const btn = findAll(app.root, 'Button')[0];
+  const txt = findAll(app.root, 'Text')[0];
+  eq(txt.rect.y, 40, 'offset 不影响邻居布局');
+  clickAt(app, 60, 20);           // 原位置
+  eq(clicks, 0, 'offset 后原位置点不到');
+  clickAt(app, 60, 120);          // 偏移后位置
+  eq(clicks, 1, 'offset 后新位置点得到');
+  app.destroy();
+}
+throws(() => mount(() => h(Column, null, h(View, { offsetZ: 5 }))),
+  /offset/, '未知 offsetZ 报错并建议');
+
 
 console.log(`\n${pass} 通过，${fail} 失败`);
 process.exit(fail ? 1 : 0);

@@ -1,5 +1,5 @@
 /* ================================================================
- * canvas-ui.js  v1.1.1
+ * canvas-ui.js  v1.2.0
  * 一个把整个应用界面画在 <canvas> 上的小 UI 库，零依赖、单文件。
  *
  * 用法（ES module + JSX，配合 esbuild/vite 的 automatic runtime）：
@@ -27,13 +27,16 @@
  * ScrollView 是通用纵向滚动容器，任意子节点按 Column 语义排版、
  * 内容超高时可滚（子节点全量布局/绘制，不做虚拟化）。
  *
+ * 动画：useFrame(cb) 每帧回调、useAnimatedValue(initial) 带 animateTo
+ * 的数值 signal，offsetX/offsetY 是不参与布局的绘制偏移（命中跟随）。
+ *
  * 已知代价（和 Flutter Web 同类）：文字不能选中复制、没有无障碍
  * 语义树、SEO 不友好；文本输入靠一个隐藏的 <input> 承接 IME。
  * ================================================================ */
 const CanvasUI = (() => {
 'use strict';
 
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -140,6 +143,96 @@ function useSignal(initial) {
 function useApp() {
   if (!hookCtx) throw new Error('useApp 只能在组件函数里调用');
   return hookCtx.app;
+}
+
+/* ---------------- 动画：帧回调 + 数值补间 ----------------
+ * useFrame(cb)：组件存活期间每帧调用 cb(dtMs, nowMs)，适合连续动画
+ * （呼吸、跑动、Zzz 上浮这类没有终点的）。组件从树上消失后自动注销：
+ * 每轮 render 给回调打代次标记，render 结束后清掉没被刷新的。
+ * useAnimatedValue(initial)：一个数值 signal，多了 animateTo/stop。
+ *   const y = useAnimatedValue(0)
+ *   y.animateTo(-24, { duration: 320, easing: 'easeOut', onDone })
+ * 补间由 app 的帧循环驱动；系统开了「减少动态效果」时直接跳到终点。
+ * 注意：动画值变化走 signal -> 整棵组件树重新展开+布局。原型规模没
+ * 问题，几千节点的树每帧全量重排会贵——这是已知代价，不是免费午餐。 */
+const EASINGS = {
+  linear: t => t,
+  easeOut: t => 1 - Math.pow(1 - t, 3),
+  easeIn: t => t * t * t,
+  easeInOut: t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2,
+  /* 轻微过冲，适合庆祝弹跳 */
+  spring: t => { const c = 1.70158; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); },
+};
+function prefersReducedMotion() {
+  try {
+    return typeof matchMedia === 'function'
+      && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch (_) { return false; }
+}
+function useFrame(cb) {
+  if (!hookCtx) throw new Error('useFrame 只能在组件函数里调用');
+  if (typeof cb !== 'function') throw new Error('useFrame 传错了：收到 '
+    + describeValue(cb) + '，只接受函数 (dtMs, nowMs) => {}。');
+  const app = hookCtx.app;
+  const id = hookCtx.key + '#' + (hookCtx.index++);
+  app._frameCbs.set(id, { cb, gen: app._renderGen });
+}
+function useAnimatedValue(initial) {
+  if (!hookCtx) throw new Error('useAnimatedValue 只能在组件函数里调用');
+  const i = hookCtx.index++;
+  const app = hookCtx.app;
+  if (!hookCtx.slots[i]) {
+    const sig = signal(Number(initial) || 0);
+    const av = {
+      get: () => sig.get(),
+      peek: () => sig.peek(),
+      set: v => { av.stop(); sig.set(Number(v) || 0); },
+      subscribe: fn => sig.subscribe(fn),
+      _tween: null,
+      animateTo(target, opts) {
+        opts = opts || {};
+        for (const k of Object.keys(opts)) {
+          if (!['duration', 'easing', 'onDone'].includes(k)) {
+            throw new Error('animateTo 传错了：未知 option ' + k
+              + '，只接受 duration / easing / onDone。');
+          }
+        }
+        const duration = opts.duration === undefined ? 300 : Number(opts.duration);
+        if (!Number.isFinite(duration) || duration < 0) {
+          throw new Error('animateTo 传错了：duration 收到 ' + describeValue(opts.duration)
+            + '，请传非负毫秒数，如 { duration: 320 }。');
+        }
+        const easingName = opts.easing === undefined ? 'easeOut' : opts.easing;
+        const easing = typeof easingName === 'function' ? easingName : EASINGS[easingName];
+        if (!easing) {
+          throw new Error('animateTo 传错了：easing 收到 ' + describeValue(easingName)
+            + '，合法值：' + Object.keys(EASINGS).join(' / ') + '，或传自定义函数。');
+        }
+        const to = Number(target);
+        if (!Number.isFinite(to)) {
+          throw new Error('animateTo 传错了：目标值收到 ' + describeValue(target)
+            + '，请传数字。');
+        }
+        av.stop();
+        if (duration === 0 || prefersReducedMotion()) {
+          sig.set(to);
+          if (opts.onDone) opts.onDone();
+          return av;
+        }
+        av._tween = { from: sig.peek(), to, start: performance.now(),
+                      duration, easing, onDone: opts.onDone, sig, av };
+        app._tweens.add(av._tween);
+        app.repaint();
+        return av;
+      },
+      stop() {
+        if (av._tween) { app._tweens.delete(av._tween); av._tween = null; }
+      },
+      get animating() { return !!av._tween; },
+    };
+    hookCtx.slots[i] = av;
+  }
+  return hookCtx.slots[i];
 }
 
 /* ---------------- 迷你 JSX 转译器 ----------------
@@ -410,7 +503,7 @@ const PADDING_PROPS = ['padding', 'paddingX', 'paddingY', 'paddingHorizontal', '
 const COMMON_PROPS = ['key', 'children', 'style',
   'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'flex', 'flexGrow', 'flexShrink', 'alignSelf', ...MARGIN_PROPS,
-  'opacity', 'onClick', 'onPointerDown'];
+  'opacity', 'offsetX', 'offsetY', 'onClick', 'onPointerDown'];
 const CONTAINER_PROPS = [...PADDING_PROPS, 'gap', 'align', 'alignItems', 'justify',
   'justifyContent', 'background', 'bg', 'radius', 'border', 'borderWidth', 'shadow'];
 const COMPONENT_PROPS = {
@@ -439,7 +532,7 @@ const COMPONENT_PROPS = {
 const NUMERIC_PROPS = new Set([
   'width', 'height', 'w', 'h', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'gap', 'flex', 'flexGrow', 'flexShrink', 'size', 'lineHeight', 'radius',
-  'borderWidth', 'padX', 'rowHeight', 'opacity', 'min', 'max', 'step', 'shake', 'scrollTop',
+  'borderWidth', 'padX', 'rowHeight', 'opacity', 'offsetX', 'offsetY', 'min', 'max', 'step', 'shake', 'scrollTop',
   ...PADDING_PROPS.slice(1), ...MARGIN_PROPS.slice(1)
 ]);
 /* 不许负数的数值 prop（margin 全家、Slider 的 min/max/value、shake、opacity 不在此列） */
@@ -876,7 +969,7 @@ function expand(app, vnode, path) {
     const hookKey = path + '|' + (type.name || 'component') + '|' + (vnode.key ?? '');
     if (!app.hookStore.has(hookKey)) app.hookStore.set(hookKey, []);
     const prevCtx = hookCtx;
-    hookCtx = { slots: app.hookStore.get(hookKey), index: 0, app };
+    hookCtx = { slots: app.hookStore.get(hookKey), index: 0, app, key: hookKey };
     let result;
     try {
       result = type({ ...(vnode.props || {}), children: vnode.children });
@@ -1338,9 +1431,13 @@ function colorOf(app, v, fallback) {
 function paint(app, node) {
   const ctx = app.ctx, C = app.palette, p = node.props, r = node.rect;
   const alpha = p.opacity;
-  if (alpha !== undefined) {
+  const hasOffset = !!(p.offsetX || p.offsetY);
+  if (alpha !== undefined || hasOffset) {
     ctx.save();
-    ctx.globalAlpha *= Math.max(0, Math.min(1, alpha));
+    if (alpha !== undefined) ctx.globalAlpha *= Math.max(0, Math.min(1, alpha));
+    /* offsetX/offsetY：只挪绘制位置、不参与布局，动画/浮层靠它；
+     * 命中测试同步跟随（见 hitTest），邻居布局不受影响。 */
+    if (hasOffset) ctx.translate(p.offsetX || 0, p.offsetY || 0);
   }
   switch (node.type) {
     case 'Column': case 'Row': case 'View': case 'Fragment': {
@@ -1530,7 +1627,7 @@ function paint(app, node) {
     case 'ScrollView': paintScrollView(app, node); break;
     default: break;
   }
-  if (alpha !== undefined) ctx.restore();
+  if (alpha !== undefined || hasOffset) ctx.restore();
 }
 function inputValue(node) {
   return node.props.value !== undefined ? String(node.props.value ?? '') : (node.state.value || '');
@@ -1640,20 +1737,22 @@ function paintScrollView(app, node) {
 }
 
 /* ---------------- 命中测试与事件冒泡 ---------------- */
-function hitTest(node, x, y, path) {
+function hitTest(node, x, y, path, ox, oy) {
+  ox = (ox || 0) + (node.props.offsetX || 0);
+  oy = (oy || 0) + (node.props.offsetY || 0);
   const r = node.rect;
-  if (x < r.x || x > r.x + r.w || y < r.y || y > r.y + r.h) return null;
+  if (x < r.x + ox || x > r.x + ox + r.w || y < r.y + oy || y > r.y + oy + r.h) return null;
   path.push(node);
   if (node.type === 'ScrollList') {
     const rows = node._visibleRows || [];
     for (let k = rows.length - 1; k >= 0; k--) {
-      const hit = hitTest(rows[k], x, y, path.slice());
+      const hit = hitTest(rows[k], x, y, path.slice(), ox, oy);
       if (hit) return hit;
     }
     return { node, path };
   }
   for (let k = node.children.length - 1; k >= 0; k--) {
-    const hit = hitTest(node.children[k], x, y, path.slice());
+    const hit = hitTest(node.children[k], x, y, path.slice(), ox, oy);
     if (hit) return hit;
   }
   return { node, path };
@@ -1722,6 +1821,7 @@ function createApp(canvas, rootInput, options) {
     stats: { fps: 60, paints: 0, visibleRows: 0 },
     particles: [],
     _switches: [], _scrollables: [],
+    _frameCbs: new Map(), _tweens: new Set(), _renderGen: 0,
     _needsLayout: true, _needsPaint: true, _destroyed: false,
     _focusedNode: null, _dragging: null, _downHit: null, _downPos: null, _moved: false,
     repaint() { app._needsPaint = true; },
@@ -1808,6 +1908,7 @@ function createApp(canvas, rootInput, options) {
   function renderNow() {
     if (rendering) { renderQueued = true; return; }
     rendering = true;
+    app._renderGen++;
     try {
       app._switches = [];
       app._scrollables = [];
@@ -1833,6 +1934,10 @@ function createApp(canvas, rootInput, options) {
         }
       }
       app.relayout();
+      /* useFrame 注销：这轮 render 没再注册的回调 = 组件已消失 */
+      app._frameCbs.forEach((entry, id) => {
+        if (entry.gen < app._renderGen) app._frameCbs.delete(id);
+      });
     } finally {
       rendering = false;
     }
@@ -1913,6 +2018,22 @@ function createApp(canvas, rootInput, options) {
       app.particles.forEach(pt => {
         pt.x += pt.vx * dt / 1000; pt.y += pt.vy * dt / 1000; pt.vy += 420 * dt / 1000;
       });
+      animating = true;
+    }
+    if (app._tweens.size) {
+      [...app._tweens].forEach(tw => {
+        const t = Math.min(1, (now - tw.start) / tw.duration);
+        tw.sig.set(tw.from + (tw.to - tw.from) * tw.easing(t));
+        if (t >= 1) {
+          app._tweens.delete(tw);
+          if (tw.av._tween === tw) tw.av._tween = null;
+          if (tw.onDone) tw.onDone();
+        }
+      });
+      animating = true;
+    }
+    if (app._frameCbs.size) {
+      [...app._frameCbs.values()].forEach(entry => entry.cb(dt, now));
       animating = true;
     }
     if (app.ui.focusedPath) animating = true; /* 光标闪烁 */
@@ -2171,7 +2292,7 @@ function render(rootInput, canvas, options) {
 }
 
 return {
-  VERSION, signal, computed, effect, useSignal, useApp,
+  VERSION, signal, computed, effect, useSignal, useApp, useFrame, useAnimatedValue, EASINGS,
   jsx, jsxs, h, createElement, Fragment,
   Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw,
   createApp, render, transformJSX
@@ -2181,7 +2302,7 @@ return {
 
 /* ES module 出口（页面内嵌版用 window.CanvasUI，仓库版用具名导出） */
 export const {
-  VERSION, signal, computed, effect, useSignal, useApp,
+  VERSION, signal, computed, effect, useSignal, useApp, useFrame, useAnimatedValue, EASINGS,
   jsx, jsxs, h, createElement, Fragment,
   Column, Row, View, Text, Button, Input, Switch, Slider, ScrollList, ScrollView, Image, Spacer, Paw,
   createApp, render, transformJSX

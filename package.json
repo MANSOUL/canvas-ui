@@ -1,6 +1,6 @@
 {
   "name": "@mansoul/canvas-ui",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "用 JSX 写 Canvas 应用：声明式组件 + 简化 Flexbox 布局 + Canvas2D 渲染 + signals，单文件零依赖",
   "type": "module",
   "main": "canvas-ui.js",
@@ -17,5 +17,14 @@
     "type": "git",
     "url": "https://github.com/MANSOUL/canvas-ui.git"
   },
-  "keywords": ["canvas", "jsx", "ui", "flexbox", "signals", "canvas2d", "scrollview"]
+  "keywords": [
+    "canvas",
+    "jsx",
+    "ui",
+    "flexbox",
+    "signals",
+    "canvas2d",
+    "scrollview",
+    "animation"
+  ]
 }
