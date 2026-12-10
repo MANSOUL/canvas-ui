@@ -187,6 +187,8 @@ function Detail(props) {
 ```
 
 - 控制器：`push(name, params) / pop() / replace(name, params) / reset(name, params) / canPop() / current()`，页面 props 和 `useNavigation()` 都能拿到；push 未知页名报错并建议最接近的。页面收到 `route={name, params}`。
+- **`initial` 只在首帧生效**：挂载后改 `initial` 不会跳页，所以直接报错（v1.4.1 起）——跳页用 `navigation.reset(name)` / `push(name)`，整栈重挂给 `<Navigator>` 换 `key`。
+- **`screens` 可动态增删**（v1.4.1 起控制器读最新一份）：登录后注册、按权限加页，新增后立刻能 push；删未显示的页没问题，删**正在显示/保活**的页会报错——先 `reset()/pop()` 离开该页再删。
 - **保活语义**：`keepAlive` 默认 true——栈内页面 useSignal 状态与滚动位置按栈帧保留，pop 回去还在；离屏页不展开/不绘制/不跑 useFrame。`keepAlive={false}` 被盖住的页转场后销毁状态。pop/replace 的帧转场后销毁 hook/state。
 - 转场 `slide`（推入右滑入、返回反向）/ `fade` / `none`，`duration` 毫秒；减少动态效果时直接切。转场中两页同画、命中只给顶页。
 - `hash`：同步 `location.hash`（`#/页名`），浏览器返回键自动 pop；不传不碰地址栏。
@@ -261,7 +263,7 @@ function Puppy() {
 ## 测试
 
 ```bash
-npm test   # node tests/run.mjs，canvas/document 桩环境，270 项断言
+npm test   # node tests/run.mjs，canvas/document 桩环境，292 项断言
 ```
 
 ## License

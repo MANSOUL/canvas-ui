@@ -105,7 +105,7 @@ function throws(fn, pattern, name) {
 }
 
 /* ---------- 版本与导出 ---------- */
-eq(VERSION, '1.4.0', '版本号');
+eq(VERSION, '1.4.1', '版本号');
 for (const n of ['createApp','render','signal','computed','effect','useSignal',
   'jsx','jsxs','h','Column','Row','View','Text','Button','Input',
   'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX',
@@ -1036,6 +1036,96 @@ throws(() => mount(() => h(Navigator, { screens: { home: () => h(Text, null, 'x'
 throws(() => mount(() => h(Navigator, { screens: {} })), /screens/, 'Navigator screens 空报错');
 throws(() => mount(() => h(Navigator, { screens: { home: () => h(Text, null, 'x') }, transition: 'zoom' })),
   /slide/, 'Navigator transition 拼错报错列合法值');
+
+/* ---------- v1.4.1：Navigator 审计修复 ---------- */
+{
+  // replace × 无转场（none / duration=0）不崩，被替换帧状态销毁
+  for (const extra of [{ transition: 'none' }, { transition: 'slide', duration: 0 }]) {
+    let navRef = null;
+    function Home() {
+      navRef = useNavigation();
+      const n = useSignal(0);
+      return h(Column, null, h(Text, null, 'home ' + n.get()),
+        h(Button, { onClick: () => n.set(9) }, 'set9'));
+    }
+    function Detail() { return h(Text, null, 'detail'); }
+    const app = mount(() => h(Navigator, { initial: 'home', ...extra,
+      screens: { home: Home, detail: Detail } }));
+    const btn = findAll(app.root, 'Button')[0];
+    clickAt(app, btn.rect.x + 10, btn.rect.y + 10);
+    ok(findAll(app.root, 'Text').some(t => t.props.text === 'home 9'), 'replace 前 home 状态=9');
+    navRef.replace('detail');
+    flushFrames();
+    eq(navRef.current().name, 'detail', '无转场 replace 到 detail 不崩');
+    eq(navRef.current().depth, 1, 'replace 不加深栈');
+    eq(navRef.canPop(), false, 'replace 后仍是根页');
+    navRef.replace('home');
+    flushFrames();
+    ok(findAll(app.root, 'Text').some(t => t.props.text === 'home 0'),
+      '被 replace 的帧状态已销毁（home 计数重置）');
+    // reset/pop/push 无转场同路径不崩
+    navRef.push('detail'); flushFrames();
+    navRef.reset('home'); flushFrames();
+    eq(navRef.current().name, 'home', '无转场 reset 回 home');
+    eq(navRef.current().depth, 1, 'reset 单页栈');
+    app.destroy();
+  }
+}
+{
+  // replace × 有转场：转场结束后旧帧销毁（flush 足够帧推进时钟）
+  let navRef = null;
+  function Home() { navRef = useNavigation(); return h(Text, null, 'home'); }
+  function Detail() { return h(Text, null, 'detail'); }
+  const app = mount(() => h(Navigator, { initial: 'home', transition: 'slide', duration: 32,
+    screens: { home: Home, detail: Detail } }));
+  navRef.replace('detail');
+  flushFrames(10);
+  eq(navRef.current().name, 'detail', '有转场 replace 到 detail');
+  app.destroy();
+}
+{
+  // screens 动态新增：挂载后加页可 push；删未显示页后 push 报错
+  const loggedIn = signal(false);
+  let navRef = null;
+  function Home() { navRef = useNavigation(); return h(Text, null, 'home'); }
+  function Detail() { return h(Text, null, 'detail'); }
+  const app = mount(() => h(Navigator, { initial: 'home', transition: 'none',
+    screens: loggedIn.get() ? { home: Home, detail: Detail } : { home: Home } }));
+  throws(() => navRef.push('detail'), /没有叫/, '未注册页 push 报错');
+  loggedIn.set(true); flushFrames();
+  navRef.push('detail'); flushFrames();
+  eq(navRef.current().name, 'detail', 'screens 动态新增后可 push 新页');
+  navRef.pop(); flushFrames();
+  loggedIn.set(false); flushFrames();
+  eq(navRef.current().name, 'home', '删未显示页不影响当前页');
+  throws(() => navRef.push('detail'), /没有叫/, '删页后 push 该页报错');
+  app.destroy();
+}
+{
+  // screens 删除正在显示的页面：明确报错，不崩在 undefined 上
+  const showHome = signal(true);
+  function Home() { return h(Text, null, 'home'); }
+  function Detail() { return h(Text, null, 'detail'); }
+  const app = mount(() => h(Navigator, { initial: 'home', transition: 'none',
+    screens: showHome.get() ? { home: Home, detail: Detail } : { detail: Detail } }));
+  throws(() => { showHome.set(false); flushFrames(); }, /还在导航栈里/,
+    '删除正在显示的页面报错说清');
+  try { app.destroy(); } catch (_) {}
+}
+{
+  // initial 挂载后变更报错指路 reset；同值重渲染不报错
+  const init = signal('home');
+  let navRef = null;
+  function Home() { navRef = useNavigation(); return h(Text, null, 'home'); }
+  function Detail() { return h(Text, null, 'detail'); }
+  const app = mount(() => h(Navigator, { initial: init.get(), transition: 'none',
+    screens: { home: Home, detail: Detail } }));
+  init.set('home'); flushFrames();
+  eq(navRef.current().name, 'home', 'initial 同值重渲染不报错');
+  throws(() => { init.set('detail'); flushFrames(); }, /reset/,
+    'initial 变更报错指路 reset');
+  try { app.destroy(); } catch (_) {}
+}
 
 /* ---------- v1.4.0：文字选中 ---------- */
 {

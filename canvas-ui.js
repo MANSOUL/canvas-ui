@@ -1,5 +1,5 @@
 /* ================================================================
- * canvas-ui.js  v1.4.0
+ * canvas-ui.js  v1.4.1
  * 一个把整个应用界面画在 <canvas> 上的小 UI 库，零依赖、单文件。
  *
  * 用法（ES module + JSX，配合 esbuild/vite 的 automatic runtime）：
@@ -37,6 +37,8 @@
  * 手势：onPointerDown/Up/Move/Cancel、onLongPress（库判定，移动/松手/
  * 滚动取消）、onContextMenu（右键，阻止浏览器菜单）。
  *
+ * v1.4.1：Navigator 修复——replace 在无转场时崩溃、screens 动态
+ * 增删后控制器仍用旧表、initial 挂载后变更静默忽略（现报错指路 reset）。
  * v1.4.0：Navigator 页面栈+转场、Text selectable 选字复制、
  * ScrollList 变高行虚拟化（estimatedRowHeight）、offset/opacity/
  * rotate/scale 可直接绑 AnimatedValue 走绘制快路径（不重展开/布局），
@@ -48,7 +50,7 @@
 const CanvasUI = (() => {
 'use strict';
 
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -1163,17 +1165,26 @@ const NO_CHILDREN_HINTS = {
  *   浏览器返回键触发 hashchange 自动 pop；不传则不碰地址栏。
  * - 返回手势：左边缘（24px 内）按下右滑超 60px 自动 pop（canPop 时）。
  */
-function navController(app, path, state, screens) {
+function navController(app, path, state) {
   if (state.controller) return state.controller;
+  /* screens 每次 expand 写回 state（见 Navigator 展开处），控制器读最新一份，
+   * 挂载后动态新增/删除页面（登录后注册、按权限增删）立刻生效，
+   * 不闭包捕获首帧 screens。 */
+  const screens = () => state.screens || {};
   const ctl = {
     push(name, params) { ctl._go(name, params, 'push'); },
     replace(name, params) { ctl._go(name, params, 'replace'); },
     reset(name, params) {
-      if (!screens[name]) throw navUnknown(name, screens);
+      if (!screens()[name]) throw navUnknown(name, screens());
       const old = state.stack;
+      const prevTransition = state.transition;
       state.stack = [{ name, params: params || {}, key: 'f' + (++state.seq) }];
       state.transition = null;
       old.forEach(fr => cleanupNavFrame(app, path, fr));
+      /* 转场中途 reset：被 pop 掉的 from 帧不在 stack 里，单独销毁防泄漏 */
+      if (prevTransition && !old.includes(prevTransition.from)) {
+        cleanupNavFrame(app, path, prevTransition.from);
+      }
       syncNavHash(state);
       app.requestRender();
     },
@@ -1193,13 +1204,15 @@ function navController(app, path, state, screens) {
       return { name: top.name, params: top.params, depth: state.stack.length };
     },
     _go(name, params, mode) {
-      if (!screens[name]) throw navUnknown(name, screens);
+      if (!screens()[name]) throw navUnknown(name, screens());
       const from = state.stack[state.stack.length - 1];
       const to = { name, params: params || {}, key: 'f' + (++state.seq) };
       state.stack = mode === 'replace'
         ? [...state.stack.slice(0, -1), to] : [...state.stack, to];
-      startNavTransition(app, state, from, to, 1);
-      if (mode === 'replace') state.transition.destroyFrom = true;
+      /* replace 的旧帧必须销毁：有转场时转场结束销毁，无转场
+       * （none/duration=0/减少动态效果）立即销毁，不能假设
+       * state.transition 非空（v1.4.0 在这里崩溃）。 */
+      startNavTransition(app, state, from, to, 1, mode === 'replace');
       syncNavHash(state);
       app.requestRender();
     }
@@ -1212,16 +1225,23 @@ function navUnknown(name, screens) {
   return new Error('导航传错了：没有叫 ' + describeValue(name) + ' 的页面，screens 里只有 '
     + Object.keys(screens).join(' / ') + '。' + (suggestion ? '是不是想写 "' + suggestion + '"？' : ''));
 }
-function startNavTransition(app, state, from, to, dir) {
+function startNavTransition(app, state, from, to, dir, forceDestroyFrom) {
+  const destroyFrom = !!forceDestroyFrom || dir < 0 || state.keepAlive === false;
+  /* 转场中途又导航：上一段转场若要销毁 from 帧，现在就销毁，别泄漏；
+   * 但它若正是这次的 from/to（保活页被重新推入）则不能动。 */
+  const prev = state.transition;
+  if (prev && prev.destroyFrom && prev.from !== from && prev.from !== to) {
+    cleanupNavFrame(app, state.path, prev.from);
+  }
   const type = state.transitionType || 'slide';
   const duration = state.duration ?? 280;
   if (type === 'none' || duration === 0 || prefersReducedMotion()) {
     state.transition = null;
-    if (dir < 0 || state.keepAlive === false) cleanupNavFrame(app, state.path, from);
+    if (destroyFrom) cleanupNavFrame(app, state.path, from);
     return;
   }
   state.transition = { from, to, dir, type, duration, start: performance.now(),
-    destroyFrom: dir < 0 || state.keepAlive === false };
+    destroyFrom };
 }
 function cleanupNavFrame(app, navPath, frame) {
   if (!frame) return;
@@ -1308,23 +1328,46 @@ function expand(app, vnode, path) {
           + '，页面必须是自定义组件函数（返回 JSX），不能是内置组件或普通值。');
       }
     }
-    const initial = props.initial !== undefined ? props.initial : Object.keys(screens)[0];
-    if (!screens[initial]) throw navUnknown(initial, screens);
     const stateKey = path + '|Navigator|' + (vnode.key ?? '');
     if (!app.stateStore.has(stateKey)) app.stateStore.set(stateKey, {});
     const state = app.stateStore.get(stateKey);
     state.path = path;
+    state.screens = screens;
     state.transitionType = props.transition || 'slide';
     state.duration = props.duration ?? 280;
     state.hashEnabled = !!props.hash;
     state.keepAlive = props.keepAlive !== false;
     if (!state.stack) {
+      const initial = props.initial !== undefined ? props.initial : Object.keys(screens)[0];
+      if (!screens[initial]) throw navUnknown(initial, screens);
+      state.initial = initial;
       state.seq = 0;
       state.stack = [{ name: initial, params: {}, key: 'f0' }];
       state.transition = null;
+    } else if (props.initial !== undefined && props.initial !== state.initial) {
+      /* initial 只管首帧：挂载后改它不会跳页，静默忽略最坑人，直接报错指路。
+       * 真想换起始页用 navigation.reset(name)；想整栈重挂给 Navigator 换 key。 */
+      throw new Error('prop 不生效：<Navigator> 的 initial 从 ' + describeValue(state.initial)
+        + ' 改成了 ' + describeValue(props.initial)
+        + '，但 initial 只在首帧生效，改它不会跳页，所以直接报错。'
+        + '跳到别的页面用 navigation.reset(' + describeValue(props.initial)
+        + ')（或 push）；想让整个导航栈从头来，给 <Navigator> 换一个 key 重新挂载。');
     }
-    for (const fr of state.stack) if (!screens[fr.name]) throw navUnknown(fr.name, screens);
-    const controller = navController(app, path, state, screens);
+    /* screens 动态删页：栈里（含转场中）还有帧在用被删的页时报错说清，
+     * 不崩在 screens[fr.name] 是 undefined 上。先 reset/pop 离开该页再删。 */
+    const liveFrames = state.transition
+      ? [...state.stack, state.transition.from] : state.stack;
+    for (const fr of liveFrames) {
+      if (!screens[fr.name]) {
+        throw new Error('screens 传错了：页面 ' + describeValue(fr.name)
+          + ' 还在导航栈里（当前栈：' + state.stack.map(f => f.name).join(' → ')
+          + '），但 screens 里已经没有它了，正在显示/保活的页面不能直接删。'
+          + '请先 navigation.reset()/pop() 离开该页，再从 screens 移除；'
+          + '或者把该页保留在 screens 里。screens 现在只有 '
+          + Object.keys(screens).join(' / ') + '。');
+      }
+    }
+    const controller = navController(app, path, state);
     state.controller = controller;
     if (!app._navigators) app._navigators = new Map();
     app._navigators.set(path, { state, controller });
