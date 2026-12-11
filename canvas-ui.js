@@ -37,6 +37,8 @@
  * 手势：onPointerDown/Up/Move/Cancel、onLongPress（库判定，移动/松手/
  * 滚动取消）、onContextMenu（右键，阻止浏览器菜单）。
  *
+ * v1.4.2：文字宽度 LRU 缓存（font+文本为键，上限 2000 条）——
+ * 动画帧/滚动重绘不再每帧重复 measureText 同一批文字。
  * v1.4.1：Navigator 修复——replace 在无转场时崩溃、screens 动态
  * 增删后控制器仍用旧表、initial 挂载后变更静默忽略（现报错指路 reset）。
  * v1.4.0：Navigator 页面栈+转场、Text selectable 选字复制、
@@ -50,7 +52,7 @@
 const CanvasUI = (() => {
 'use strict';
 
-const VERSION = '1.4.1';
+const VERSION = '1.4.2';
 const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -1580,6 +1582,32 @@ function clampSize(v, min, max) {
 function fontOf(p) {
   return (p.weight || 400) + ' ' + (p.size || 15) + 'px ' + (p.mono ? MONO : FONT);
 }
+/* 文字宽度缓存：measureText 是全量重绘里少数真正贵的调用之一，
+ * 而同一批文字（按钮标签、居中文本、省略号二分、换行前缀）在
+ * 动画帧、滚动、hover 重绘时会被反复量。宽度只取决于 font 与
+ * 文本（库只用系统字体栈，无 webfont 迟到加载使缓存失效的问题），
+ * 故以 ctx.font + 文本为键做每 app 的 LRU 缓存，上限 2000 条；
+ * 超长字符串不入缓存，避免大段文本把键内存吃满。调用前必须
+ * 已设好 ctx.font（现有全部调用点都满足）。 */
+const TEXT_WIDTH_CACHE_MAX = 2000;
+function textWidth(app, text) {
+  const ctx = app.ctx;
+  const str = String(text);
+  if (str.length > 512) return ctx.measureText(str).width;
+  const cache = app._textWidthCache || (app._textWidthCache = new Map());
+  const key = ctx.font + '\u0000' + str;
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    cache.delete(key); cache.set(key, hit); /* LRU：命中刷新新旧顺序 */
+    if (app.stats) app.stats.textCacheHits++;
+    return hit;
+  }
+  const w = ctx.measureText(str).width;
+  if (app.stats) app.stats.textMeasures++;
+  cache.set(key, w);
+  if (cache.size > TEXT_WIDTH_CACHE_MAX) cache.delete(cache.keys().next().value);
+  return w;
+}
 function wrapLines(app, text, p, maxW) {
   const ctx = app.ctx;
   ctx.font = fontOf(p);
@@ -1588,7 +1616,7 @@ function wrapLines(app, text, p, maxW) {
   for (const para of String(text).split('\n')) {
     let line = '';
     for (const ch of para) {
-      if (ctx.measureText(line + ch).width > maxW && line) { lines.push(line); line = ch; }
+      if (textWidth(app, line + ch) > maxW && line) { lines.push(line); line = ch; }
       else line += ch;
     }
     lines.push(line);
@@ -1600,11 +1628,11 @@ function ellipsize(app, text, p, maxW) {
   ctx.font = fontOf(p);
   text = String(text);
   if (maxW <= 0) return '';
-  if (ctx.measureText(text).width <= maxW) return text;
+  if (textWidth(app, text) <= maxW) return text;
   let lo = 0, hi = text.length;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (ctx.measureText(text.slice(0, mid) + '…').width <= maxW) lo = mid; else hi = mid - 1;
+    if (textWidth(app, text.slice(0, mid) + '…') <= maxW) lo = mid; else hi = mid - 1;
   }
   return text.slice(0, lo) + '…';
 }
@@ -1663,14 +1691,14 @@ function measure(app, node, availW, availH) {
     case 'Text': {
       const lines = wrapLines(app, p.text ?? '', p, availW);
       ctx.font = fontOf(p);
-      const w = Math.max(0, ...lines.map(l => ctx.measureText(l).width));
+      const w = Math.max(0, ...lines.map(l => textWidth(app, l)));
       node._lines = lines;
       size = { w: Math.ceil(w), h: lines.length * (p.lineHeight ?? Math.round((p.size || 15) * 1.45)) };
       break;
     }
     case 'Button': {
       ctx.font = fontOf({ size: p.size || 15, weight: 600 });
-      size = { w: Math.ceil(ctx.measureText(p.text || '').width) + (p.padX ?? 20) * 2, h: p.h ?? 46 };
+      size = { w: Math.ceil(textWidth(app, p.text || '')) + (p.padX ?? 20) * 2, h: p.h ?? 46 };
       break;
     }
     case 'Input': size = { w: isFinite(availW) ? Math.max(0, availW) : 220, h: p.h ?? 48 }; break;
@@ -2199,19 +2227,19 @@ function paint(app, node) {
           const a = Math.max(selRange[0], ls), b = Math.min(selRange[1], le);
           if (b <= a) return;
           let tx = r.x;
-          const tw = ctx.measureText(raw).width;
+          const tw = textWidth(app, raw);
           if (p.align === 'center') tx = r.x + (r.w - tw) / 2;
           else if (p.align === 'right') tx = r.x + r.w - tw;
-          const x1 = tx + ctx.measureText(raw.slice(0, a - ls)).width;
-          const x2 = tx + ctx.measureText(raw.slice(0, b - ls)).width;
+          const x1 = tx + textWidth(app, raw.slice(0, a - ls));
+          const x2 = tx + textWidth(app, raw.slice(0, b - ls));
           ctx.fillRect(x1, r.y + lh * idx + 2, Math.max(2, x2 - x1), lh - 4);
         });
         ctx.fillStyle = colorOf(app, p.color, C.ink);
       }
       lines.forEach((raw, idx) => {
-        const line = (!p.wrap && ctx.measureText(raw).width > r.w) ? ellipsize(app, raw, p, r.w) : raw;
+        const line = (!p.wrap && textWidth(app, raw) > r.w) ? ellipsize(app, raw, p, r.w) : raw;
         let tx = r.x;
-        const tw = ctx.measureText(line).width;
+        const tw = textWidth(app, line);
         if (p.align === 'center') tx = r.x + (r.w - tw) / 2;
         else if (p.align === 'right' || p.align === 'end') tx = r.x + r.w - tw;
         ctx.fillText(line, tx, r.y + lh * idx + lh / 2);
@@ -2269,7 +2297,7 @@ function paint(app, node) {
       ctx.fillStyle = colorOf(app, p.color, ghost ? C.ink : C.accentInk);
       ctx.textBaseline = 'middle';
       const label = ellipsize(app, p.text || '', { size: p.size || 15, weight: 600 }, r.w - 16);
-      ctx.fillText(label, r.x + (r.w - ctx.measureText(label).width) / 2, r.y + r.h / 2 + 1);
+      ctx.fillText(label, r.x + (r.w - textWidth(app, label)) / 2, r.y + r.h / 2 + 1);
       ctx.restore();
       break;
     }
@@ -2296,12 +2324,12 @@ function paint(app, node) {
         ctx.fillText(p.placeholder || '', x + padX, r.y + r.h / 2 + 1);
       } else {
         const caret = focused ? app.ui.caret : value.length;
-        const caretW = ctx.measureText(value.slice(0, caret)).width;
+        const caretW = textWidth(app, value.slice(0, caret));
         const shift = Math.max(0, caretW - textW + 8);
         const tx = x + padX - shift;
         if (focused && app.ui.selStart !== app.ui.selEnd) {
-          const a = ctx.measureText(value.slice(0, app.ui.selStart)).width;
-          const b = ctx.measureText(value.slice(0, app.ui.selEnd)).width;
+          const a = textWidth(app, value.slice(0, app.ui.selStart));
+          const b = textWidth(app, value.slice(0, app.ui.selEnd));
           ctx.fillStyle = 'rgba(255,122,69,0.30)';
           ctx.fillRect(tx + a, r.y + 9, b - a, r.h - 18);
         }
@@ -2310,7 +2338,7 @@ function paint(app, node) {
         if (focused && app.ui.composing) {
           ctx.strokeStyle = C.accent; ctx.beginPath();
           ctx.moveTo(tx, r.y + r.h - 11);
-          ctx.lineTo(tx + ctx.measureText(value).width, r.y + r.h - 11); ctx.stroke();
+          ctx.lineTo(tx + textWidth(app, value), r.y + r.h - 11); ctx.stroke();
         }
         if (focused && app.ui.selStart === app.ui.selEnd && (performance.now() % 1060) < 560) {
           ctx.fillStyle = C.accent;
@@ -2377,7 +2405,7 @@ function paint(app, node) {
           ctx.fillStyle = C.sub;
           ctx.textBaseline = 'middle';
           const msg = '图片加载失败';
-          ctx.fillText(msg, r.x + (r.w - ctx.measureText(msg).width) / 2, r.y + r.h / 2);
+          ctx.fillText(msg, r.x + (r.w - textWidth(app, msg)) / 2, r.y + r.h / 2);
         }
       }
       break;
@@ -2444,14 +2472,14 @@ function charOffsetAt(app, node, x, y) {
   const raw = lines[idx];
   ctx.font = fontOf(p);
   let tx = r.x;
-  const tw = ctx.measureText(raw).width;
+  const tw = textWidth(app, raw);
   if (p.align === 'center') tx = r.x + (r.w - tw) / 2;
   else if (p.align === 'right') tx = r.x + r.w - tw;
   let lo = 0, hi = raw.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    const wMid = ctx.measureText(raw.slice(0, mid)).width;
-    const wNext = ctx.measureText(raw.slice(0, mid + 1)).width;
+    const wMid = textWidth(app, raw.slice(0, mid));
+    const wNext = textWidth(app, raw.slice(0, mid + 1));
     if (x < tx + (wMid + wNext) / 2) hi = mid; else lo = mid + 1;
   }
   return starts[idx] + lo;
@@ -2752,7 +2780,7 @@ function createApp(canvas, rootInput, options) {
           caret: 0, selStart: 0, selEnd: 0, composing: false },
     stateStore: new Map(),
     hookStore: new Map(),
-    stats: { fps: 60, paints: 0, visibleRows: 0, renders: 0, layouts: 0 },
+    stats: { fps: 60, paints: 0, visibleRows: 0, renders: 0, layouts: 0, textMeasures: 0, textCacheHits: 0 },
     particles: [],
     _switches: [], _scrollables: [],
     _frameCbs: new Map(), _tweens: new Set(), _renderGen: 0,

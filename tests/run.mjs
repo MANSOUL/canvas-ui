@@ -105,7 +105,7 @@ function throws(fn, pattern, name) {
 }
 
 /* ---------- 版本与导出 ---------- */
-eq(VERSION, '1.4.1', '版本号');
+eq(VERSION, '1.4.2', '版本号');
 for (const n of ['createApp','render','signal','computed','effect','useSignal',
   'jsx','jsxs','h','Column','Row','View','Text','Button','Input',
   'Switch','Slider','ScrollList','ScrollView','Image','Spacer','transformJSX',
@@ -1234,6 +1234,37 @@ throws(() => mount(() => h(View, { scale: 2, scaleX: 1 })), /冲突/, 'scale 与
   flushFrames();
   await Promise.resolve();
   eq(loaded, 1, 'Image bitmap src 触发 onLoad');
+  app.destroy();
+}
+
+
+/* ---------- v1.4.2：文字宽度 LRU 缓存 ---------- */
+{
+  const app = mount(() => h(Column, { padding: 20 },
+    h(Text, { align: 'center' }, '剪贴汪小狗邮差'),
+    h(Button, null, '同步到手机')));
+  const measures0 = app.stats.textMeasures, hits0 = app.stats.textCacheHits;
+  ok(measures0 > 0, '首帧有实际 measureText：' + measures0);
+  for (let i = 0; i < 10; i++) { app.repaint(); flushFrames(1); }
+  eq(app.stats.textMeasures, measures0, '重复重绘不再新增 measureText');
+  ok(app.stats.textCacheHits > hits0, '重复重绘命中文字宽度缓存：' + app.stats.textCacheHits);
+  app.destroy();
+}
+{
+  // 同一文本、不同字号是两个键，不能串宽（桩每字 8px 与字号无关，
+  // 故断言缓存条目数而非宽度值）
+  const app = mount(() => h(Column, null,
+    h(Text, { size: 15 }, '同一句话'),
+    h(Text, { size: 30 }, '同一句话')));
+  const keys = [...app._textWidthCache.keys()].filter(k => k.endsWith('同一句话'));
+  eq(keys.length, 2, '不同字号分别缓存：' + keys.length);
+  app.destroy();
+}
+{
+  // 缓存有上限：灌入远超上限的不同文本，条目数不超 2000
+  const rows = Array.from({ length: 2600 }, (_, i) => h(Text, null, 'row-' + i));
+  const app = mount(() => h(Column, null, ...rows), 400, 600);
+  ok(app._textWidthCache.size <= 2000, '文字宽度缓存上限 2000：' + app._textWidthCache.size);
   app.destroy();
 }
 

@@ -263,7 +263,7 @@ function Puppy() {
 ## 测试
 
 ```bash
-npm test   # node tests/run.mjs，canvas/document 桩环境，292 项断言
+npm test   # node tests/run.mjs，canvas/document 桩环境，297 项断言
 ```
 
 ## License

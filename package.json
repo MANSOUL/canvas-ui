@@ -1,6 +1,6 @@
 {
   "name": "@mansoul/canvas-ui",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "用 JSX 写 Canvas 应用：声明式组件 + 简化 Flexbox 布局 + Canvas2D 渲染 + signals，单文件零依赖",
   "type": "module",
   "main": "canvas-ui.js",
