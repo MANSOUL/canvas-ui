@@ -6,7 +6,8 @@
   "main": "canvas-ui.js",
   "exports": {
     ".": "./canvas-ui.js",
-    "./jsx-runtime": "./canvas-ui/jsx-runtime.js"
+    "./jsx-runtime": "./canvas-ui/jsx-runtime.js",
+    "./jsx-dev-runtime": "./canvas-ui/jsx-dev-runtime.js"
   },
   "scripts": {
     "test": "node tests/run.mjs"
